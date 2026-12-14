@@ -31,7 +31,15 @@ With renamed copies, your files keep their names and places, so an editing proje
 
 Your word library, `word-library.md`, is saved in the folder you opened the agent in. Next time, open the agent in the same folder (keeping each shoot in its own folder inside it), so new names use the same words.
 
-The agent follows [skills/footage-renamer/SKILL.md](skills/footage-renamer/SKILL.md) and runs [scripts/footage.mjs](skills/footage-renamer/scripts/footage.mjs) for counting, pictures, checking the list, renaming and undo.
+On a Mac, after renaming, you can also have each clip's description added to its tags, so a search in Finder or Spotlight finds a clip by any word of its description. Send:
+
+```
+Use the footage renamer in this folder to add the description of each clip in [your footage folder] to its tags.
+```
+
+To take these tags off again: `Use the footage renamer in this folder to remove the description tags from the clips in [your footage folder].` Undoing the renaming takes them off too.
+
+The agent follows [skills/footage-renamer/SKILL.md](skills/footage-renamer/SKILL.md) and runs [scripts/footage.mjs](skills/footage-renamer/scripts/footage.mjs) for counting, pictures, checking the list, renaming, undo and tags (tags use [scripts/finder-tags.js](skills/footage-renamer/scripts/finder-tags.js), macOS only).
 
 Needs Node.js 20 or newer and ffmpeg. If ffmpeg is missing, the agent asks before installing it. Tests: `npm test` (needs ffmpeg).
 

@@ -389,3 +389,62 @@ test('a run stopped before it changes anything leaves no log, and undo passes ov
   assert.deepEqual(fs.readdirSync(clips).sort(), ORIGINAL, 'undo uses the log that holds the renames');
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+// Finder tags, read and set the way the script does it (finder-tags.js, macOS only).
+const FINDER_TAGS = path.join(path.dirname(SCRIPT), 'finder-tags.js');
+function finder(mode, list) {
+  const f = path.join(os.tmpdir(), `finder-tags-test-${process.pid}.json`);
+  fs.writeFileSync(f, JSON.stringify(list));
+  const r = spawnSync('osascript', ['-l', 'JavaScript', FINDER_TAGS, mode, f], { encoding: 'utf8' });
+  fs.rmSync(f, { force: true });
+  assert.equal(r.status, 0, r.stderr);
+  return mode === 'read' ? JSON.parse(r.stdout) : Number(r.stdout);
+}
+const tagsOf = (file) => finder('read', [{ path: file }])[0];
+
+test('tags: each renamed file or copy gets its description as a Finder tag, and --remove takes it off', { skip: skip || (process.platform !== 'darwin' && 'Finder tags are a Mac feature') }, () => {
+  const { root, clips, work } = setup();
+  run(root, 'scan', 'Trip');
+  fs.writeFileSync(path.join(work, 'batch.md'), '| 1 | Pattern_Lab_Moving_Detail | Detail | Bars of color |\n| 2 | Pattern_Lab_Moving_Mood | Mood | A slow pattern |\n');
+  run(root, 'add', 'Trip');
+  let r = run(root, 'tags', 'Trip');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /Nothing has been renamed or copied yet/);
+
+  r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  const clip = path.join(clips, 'Pattern_Lab_Moving_Detail_001.MP4');
+  finder('add', [{ path: clip, tag: 'Mine' }]); // a tag the person gave the file
+  r = run(root, 'tags', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Added the description of 2 file\(s\) as a Finder tag\. Tags the files already had were kept\./);
+  assert.deepEqual(tagsOf(clip), ['Mine', 'Bars of color']);
+  assert.deepEqual(tagsOf(path.join(clips, 'Pattern_Lab_Moving_Detail_001M01.XML')), [], 'a camera file that went with its clip gets no tag');
+  assert.deepEqual(tagsOf(path.join(clips, 'IMG_0004.JPG')), [], 'a file that was not renamed gets no tag');
+  r = run(root, 'tags', 'Trip');
+  assert.match(r.out, /Added the description of 0 file\(s\) as a Finder tag; 2 already had it\./, 'running it again changes nothing');
+  r = run(root, 'tags', 'Trip', '--remove');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Removed the description tag from 2 file\(s\)\. Their other tags were kept\./);
+  assert.deepEqual(tagsOf(clip), ['Mine']);
+
+  // undo takes the description tags off as it puts the old names back.
+  run(root, 'tags', 'Trip');
+  r = run(root, 'undo', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Took the description tags off 2 file\(s\)\./);
+  assert.deepEqual(tagsOf(path.join(clips, 'C0001.MP4')), ['Mine']);
+  assert.deepEqual(tagsOf(path.join(clips, 'C0002.MP4')), []);
+
+  // With copies, the copies get the tags and the person's own files do not.
+  const library = path.join(root, 'Library');
+  run(root, 'copies', 'Trip', library);
+  r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  r = run(root, 'tags', 'Trip');
+  assert.match(r.out, /Added the description of 2 file\(s\) as a Finder tag/);
+  assert.deepEqual(tagsOf(path.join(library, 'Pattern_Lab_Moving_Mood_002.MP4')), ['A slow pattern']);
+  assert.deepEqual(tagsOf(path.join(clips, 'C0002.MP4')), [], "the person's own file gets no tag");
+  assert.ok(!fs.readdirSync(work).some((f) => f.startsWith('tags')), 'no list of tags is left in the work folder');
+  fs.rmSync(root, { recursive: true, force: true });
+});

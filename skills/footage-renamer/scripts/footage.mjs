@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TAG_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'finder-tags.js');
 const VIDEO = new Set(['.mp4', '.mov', '.m4v', '.mts', '.m2ts', '.avi', '.mkv', '.webm', '.mxf', '.3gp', '.wmv', '.mpg', '.mpeg']);
 const PHOTO = new Set(['.jpg', '.jpeg', '.png', '.heic', '.heif', '.webp', '.tif', '.tiff', '.gif', '.bmp']);
 const RAW = new Set(['.dng', '.arw', '.cr2', '.cr3', '.nef', '.raf', '.orf', '.rw2']);
@@ -74,6 +75,12 @@ const HELP = `footage.mjs: helper for the footage-renamer skill.
   node footage.mjs undo <folder>
       Undo the latest rename: put back the old names, or remove the copies
       (only those whose original is still there).
+  node footage.mjs tags <folder> [--remove]
+      Mac only. Add each file's description from rename-list.md as a Finder
+      tag to the files of the latest rename (or to the copies), so a Finder
+      or Spotlight search finds a file by the words of its description. Tags
+      already there are kept. --remove takes these description tags off;
+      undo takes them off too.
 
 The work folder is "renaming <folder name>" in the current folder, unless
 you give --work <path>. A folder's word list is word-list.md in its work
@@ -1287,20 +1294,103 @@ function rename(args) {
   console.log(saved ? `Saved ${saved} new word(s) from these names to the word library: ${lib}` : `The word library already had every word in these names: ${lib}`);
 }
 
+// The latest log that was not undone and holds a change. A log with no change in it (left by an
+// older version after a failed run) is passed over.
+function latestLog(work, given) {
+  if (given) return path.basename(given);
+  return fs.readdirSync(work).filter((f) => /^rename-log .*\.csv$/.test(f) && !/ undone( \(\d+\))?\.csv$/.test(f))
+    .sort((a, b) => fs.statSync(path.join(work, a)).mtimeMs - fs.statSync(path.join(work, b)).mtimeMs || natural(a, b))
+    .filter((f) => logRows(path.join(work, f)).length).pop();
+}
+
+// The files of a log that have a description in rename-list.md, each with its description as the
+// tag. Camera files that went with a clip have none, so they get no tag.
+function describedFiles(folder, work, rows) {
+  const state = loadState(work, folder);
+  const described = new Map(loadRows(work, state).filter((r) => r.what.trim()).map((r) => [r.current.toLowerCase(), r.what.trim()]));
+  const list = [];
+  let missing = 0;
+  for (const [oldRel, newRel, kind] of rows) {
+    if (kind !== 'file' && kind !== 'copy') continue;
+    const tag = described.get(oldRel.toLowerCase());
+    if (!tag) continue;
+    const p = path.join(folder, newRel);
+    if (fs.existsSync(p)) list.push({ path: p, tag });
+    else missing++;
+  }
+  return { list, missing };
+}
+
+// Adds or removes the tags with finder-tags.js (macOS's own file API, so nothing has to be
+// installed) and returns how many files changed; a file's other tags are kept.
+function finderTags(mode, list, work) {
+  const listPath = freePath(path.join(work, 'tags.json'));
+  fs.writeFileSync(listPath, JSON.stringify(list));
+  try {
+    const r = spawnSync('osascript', ['-l', 'JavaScript', TAG_SCRIPT, mode, listPath], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(String(r.stderr || (r.error && r.error.message) || 'osascript did not run').trim());
+    return Number(String(r.stdout).trim()) || 0;
+  } finally {
+    fs.rmSync(listPath, { force: true });
+  }
+}
+
+// tags (Mac): each file of the latest rename, or each copy, gets its description from
+// rename-list.md as a Finder tag, which a Finder or Spotlight search finds. Running it again
+// changes nothing; --remove takes the description tags off, and undo does too.
+function tags(args) {
+  if (process.platform !== 'darwin') {
+    throw new Error('Finder tags are a Mac feature, so they cannot be added on this computer. The descriptions stay in rename-list.md, where you can search them to find a file for the person.');
+  }
+  const folder = footageFolder(args);
+  const work = workFolder(args, folder);
+  const name = fs.existsSync(work) ? latestLog(work, args.log) : '';
+  if (!name) throw new Error('Nothing has been renamed or copied yet, so there are no files to tag. Run rename first.');
+  const { list, missing } = describedFiles(folder, work, logRows(path.join(work, name)));
+  if (!list.length) {
+    console.log(missing ? `None of the ${missing} renamed file(s) is where the log says, so no tag was ${args.remove ? 'removed' : 'added'}.` : 'No renamed file has a description in rename-list.md, so no tag was added.');
+    return;
+  }
+  let changed;
+  try {
+    changed = finderTags(args.remove ? 'remove' : 'add', list, work);
+  } catch (e) {
+    console.log(`Stopped: ${e.message}`);
+    if (/permission|not permitted|denied/i.test(e.message)) console.log('Changing the files in that folder is not allowed. Get permission to change them, then run tags again; files that already have their tag are skipped.');
+    process.exitCode = 1;
+    return;
+  }
+  const rest = list.length - changed;
+  if (args.remove) console.log(`Removed the description tag from ${changed} file(s)${rest ? `; ${rest} did not have it` : ''}. Their other tags were kept.`);
+  else {
+    console.log(`Added the description of ${changed} file(s) as a Finder tag${rest ? `; ${rest} already had it` : ''}. Tags the files already had were kept.`);
+    console.log('A search in Finder or Spotlight for words of a description now finds the file.');
+  }
+  if (missing) console.log(`${missing} file(s) were not where the log says, so they were left out.`);
+}
+
 function undo(args) {
   const folder = footageFolder(args);
   const work = workFolder(args, folder);
   if (!fs.existsSync(work)) throw new Error(`There is no work folder at ${work}.`);
-  const logs = fs.readdirSync(work).filter((f) => /^rename-log .*\.csv$/.test(f) && !/ undone( \(\d+\))?\.csv$/.test(f))
-    .sort((a, b) => fs.statSync(path.join(work, a)).mtimeMs - fs.statSync(path.join(work, b)).mtimeMs || natural(a, b));
-  // A log with no change in it (left by an older version after a failed run) is passed over.
-  const name = args.log ? path.basename(args.log) : logs.filter((f) => logRows(path.join(work, f)).length).pop();
+  const name = latestLog(work, args.log);
   if (!name) throw new Error('There is no rename log to undo.');
   const logPath = path.join(work, name);
   const rows = logRows(logPath);
   let back = 0, gone = 0;
   const skipped = [];
   const copies = rows.some((r) => r[2] === 'copy' || r[2] === 'part');
+  // On a Mac, take off the description tags that tags added, so the files are as they were.
+  // Copies are removed with their tags.
+  let untagged = 0, untagNote = '';
+  if (!copies && process.platform === 'darwin') {
+    let list = [];
+    try { list = describedFiles(folder, work, rows).list; } catch { /* no list of descriptions */ }
+    if (list.length) {
+      try { untagged = finderTags('remove', list, work); }
+      catch (e) { untagNote = `The description tags could not be taken off (${e.message}), so the files keep them.`; }
+    }
+  }
   for (const [oldRel, newRel, kind] of [...rows].reverse()) {
     if (kind === 'folder') continue;
     if (kind === 'part') { fs.rmSync(path.join(folder, newRel), { force: true }); continue; } // a copy that did not finish
@@ -1336,6 +1426,8 @@ function undo(args) {
   fs.renameSync(logPath, freePath(logPath.replace(/\.csv$/, ' undone.csv')));
   if (copies) console.log(`Removed ${gone} copied file(s)${removed ? ` and ${removed} empty folder(s)` : ''}. The files in ${folder} were not changed.`);
   else console.log(`Put back the old names of ${back} file(s)${removed ? ` and removed ${removed} empty folder(s)` : ''}.`);
+  if (untagged) console.log(`Took the description tags off ${untagged} file(s).`);
+  if (untagNote) console.log(untagNote);
   const lib = libraryPath(args);
   if (fs.existsSync(lib)) console.log(`The words that renaming saved are still in the word library (${lib}); remove any the person does not want.`);
   if (skipped.length) {
@@ -1359,6 +1451,7 @@ try {
     case 'copies': copies(args); break;
     case 'rename': rename(args); break;
     case 'undo': undo(args); break;
+    case 'tags': tags(args); break;
     default: console.log(HELP);
   }
 } catch (e) {

@@ -157,6 +157,14 @@ Make their changes through batch.md and add. If they changed the file themselves
 
 If the person asks to undo the renaming or for the old names back, run `undo`. It reverses the latest rename from its log. Files that were renamed or moved since then are skipped and listed. If the renaming made copies, undo deletes the copies, except any whose original is gone or has changed, since that copy may be the only one; the person's own files, and files that were in that folder before, are not touched. Before you run it for copies, tell them which folder's copies will be deleted and wait for their OK. The words that renaming saved stay in the word library; tell the person, and remove any they don't want from word-library.md.
 
+## Descriptions as tags (optional, Mac only)
+
+If the person asks to add the descriptions to their files' tags, or to find their clips in Finder by what is in them, run `tags` on the folder after renaming. It adds each file's description from rename-list.md as a Finder tag to the files of the latest renaming, or to the copies, and keeps the tags the files already have; camera files that went with a clip get none. Do not set tags any other way. Tell them how many files got a tag, and that a search in Finder or Spotlight for a word of a description now finds the file, even a word that is not in its name. If writing to those files is not allowed, ask the person to let you, then run `tags` again; files that already have their tag are skipped.
+
+If they ask to take the tags off, run `tags` with `--remove`. `undo` takes them off too, so there is no need to remove them before undoing.
+
+On Windows there are no Finder tags, and `tags` says so. Tell the person, and offer to find a clip for them from the descriptions in rename-list.md when they describe it.
+
 ## Next time
 
 The person sends the same request with another folder, from the same place. Follow the same steps; in step 5, start the word list from the words in their word library.
