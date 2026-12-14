@@ -448,3 +448,62 @@ test('tags: each renamed file or copy gets its description as a Finder tag, and 
   assert.ok(!fs.readdirSync(work).some((f) => f.startsWith('tags')), 'no list of tags is left in the work folder');
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('a file no picture can be made from keeps its name, gets no description and is not copied', { skip }, () => {
+  const { root, clips, work } = setup();
+  fs.writeFileSync(path.join(clips, 'C0009.MP4'), 'not a video'); // a damaged clip
+  let r = run(root, 'scan', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Found 4 clip\(s\)/);
+  assert.match(r.out, /Could not read 1 file\(s\), so no picture can be made from them and they keep their names; they may be damaged: C0009\.MP4/);
+  r = run(root, 'pictures', 'Trip');
+  assert.match(r.out, /1 could not be made/);
+  assert.match(r.out, /so this file keeps its name\. Do not name or describe it; tell the person which file it is, as it may be damaged\./);
+  const note = /\| 3 \| C0009\.MP4 \|\s*\|\s*\| No picture could be made from this file, so it keeps its name\. It may be damaged\. \|/;
+  assert.match(listOf(work), note);
+
+  // A name and description for it are not taken, even when the rest of the batch is.
+  fs.writeFileSync(path.join(work, 'batch.md'), [
+    '| 1 | Pattern_Lab_Moving_Detail | Detail | Bars of color |',
+    '| 2 | Pattern_Lab_Moving_Mood | Mood | A slow pattern |',
+    '| 3 | Music-notation_Black-background_Animating_Graphic | Graphic | A guess |',
+    '| 4 | Pattern_Lab_Moving_Detail | Detail | Short bars |',
+  ].join('\n'));
+  r = run(root, 'add', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Added 3 row\(s\)/);
+  assert.match(r.out, /Not added: row 3 \(C0009\.MP4\)\. No picture could be made from this file, so a name or description would be a guess; leave it out of batch\.md\./);
+  assert.match(r.out, /3 of 3 files have a new name; 3 have a description\./);
+  assert.match(r.out, /1 file\(s\) keep their names, because no picture could be made from them; they may be damaged: row 3 \(C0009\.MP4\)\. Do not name or describe them\./);
+  assert.doesNotMatch(r.out, /Next file without/);
+  assert.match(listOf(work), note);
+  assert.doesNotMatch(listOf(work), /A guess|Music-notation/);
+
+  // A name typed into the list by hand for it is dropped as well.
+  fs.writeFileSync(path.join(work, 'rename-list.md'), listOf(work).replace(/\| 3 \| C0009\.MP4 \|\s*\|/, '| 3 | C0009.MP4 | Pattern_Lab_Moving_Mood |'));
+  r = run(root, 'rename', 'Trip', '--dry-run');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Ready to rename 3 file\(s\)/);
+  assert.match(r.out, /1 file\(s\) keep their names, because no picture could be made from them; they may be damaged: row 3 \(C0009\.MP4\)\./);
+  assert.doesNotMatch(r.out, /have no new name/);
+
+  const library = path.join(root, 'Library');
+  run(root, 'copies', 'Trip', library);
+  r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /1 file\(s\) keep their names and are not copied, because no picture could be made from them/);
+  assert.ok(fs.existsSync(path.join(clips, 'C0009.MP4')), 'the damaged file is left as it is');
+  assert.deepEqual(fs.readdirSync(library).filter((f) => /\.MP4$/i.test(f)).sort(),
+    ['Pattern_Lab_Moving_Detail_001.MP4', 'Pattern_Lab_Moving_Detail_004.MP4', 'Pattern_Lab_Moving_Mood_002.MP4']);
+
+  // Once the file can be read again and a picture is made, it can be described and named.
+  const fix = spawnSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=10', '-t', '1', '-pix_fmt', 'yuv420p', path.join(clips, 'C0009.MP4')]);
+  assert.equal(fix.status, 0, String(fix.stderr));
+  run(root, 'scan', 'Trip');
+  r = run(root, 'pictures', 'Trip');
+  assert.doesNotMatch(r.out, /could not be made/);
+  assert.doesNotMatch(listOf(work), /No picture could be made/);
+  r = run(root, 'status', 'Trip');
+  assert.match(r.out, /Next file without a description: row 3 \(C0009\.MP4\)/);
+  fs.rmSync(root, { recursive: true, force: true });
+});

@@ -25,6 +25,9 @@ const FRAME_BOX = 360; // each frame of a clip's picture fits in a 360 x 360 box
 const PHOTO_BOX = 600; // a photo's picture fits in a 600 x 600 box
 const STATE_FILE = 'files.json';
 const LIST_FILE = 'rename-list.md';
+// What the list says for a file no picture could be made from. Such a file keeps its name: with no
+// picture to look at, any name would be a guess (a Codex test named an unreadable clip anyway).
+const NO_PICTURE = 'No picture could be made from this file, so it keeps its name. It may be damaged.';
 const BATCH_FILE = 'batch.md';
 const LIBRARY_FILE = 'word-library.md';
 const WORD_LIST_FILE = 'word-list.md';
@@ -528,7 +531,7 @@ function parseTable(text) {
 }
 
 function emptyRows(state) {
-  return state.items.map((it, i) => ({ n: i + 1, current: it.file, ext: path.extname(it.file), newName: '', use: '', what: '' }));
+  return state.items.map((it, i) => ({ n: i + 1, current: it.file, ext: path.extname(it.file), newName: '', use: '', what: '', none: Boolean(it.noPicture) }));
 }
 
 function loadRows(work, state) {
@@ -541,22 +544,24 @@ function loadRows(work, state) {
     const r = byName.get(current.toLowerCase());
     if (!r) continue;
     r.newName = newName; r.use = use; r.what = what.join(' / ');
+    if (r.what === NO_PICTURE) r.what = '';
   }
   return rows;
 }
 
 function writeList(work, state, rows) {
   const named = rows.filter((r) => r.newName).length;
+  const none = rows.filter((r) => r.none).length;
   const lines = [
     `# Rename list: ${path.basename(state.folder)}`,
     '',
     `Folder: ${state.folder}`,
     '',
-    `${rows.length} files, ${named} with a new name. New names follow Subject_Place_Action_Use_number. Nothing is renamed until you say OK.`,
+    `${rows.length} files, ${named} with a new name${none ? `; ${none} keep their names, because no picture could be made from them` : ''}. New names follow Subject_Place_Action_Use_number. Nothing is renamed until you say OK.`,
     '',
     "| # | Current name | New name | Use | What's in it |",
     '|---|---|---|---|---|',
-    ...rows.map((r) => `| ${r.n} | ${cell(r.current)} | ${cell(r.newName)} | ${cell(r.use)} | ${cell(r.what)} |`),
+    ...rows.map((r) => `| ${r.n} | ${cell(r.current)} | ${cell(r.newName)} | ${cell(r.use)} | ${cell(r.what || (r.none ? NO_PICTURE : ''))} |`),
   ];
   fs.writeFileSync(path.join(work, LIST_FILE), lines.join('\n') + '\n');
 }
@@ -737,6 +742,7 @@ function checkRows(rows) {
 function finishRows(rows, first = 0) {
   const width = Math.max(3, String(rows.length + first).length);
   for (const r of rows) {
+    if (r.none) { r.newName = ''; r.use = ''; continue; }
     const words = r.newName ? cleanWords(r.newName) : '';
     r.newName = words ? `${words}_${pad(r.n + first, width)}${r.ext}` : '';
     if (words && !r.use) r.use = words.split('_')[3] || '';
@@ -747,12 +753,22 @@ function sortItems(items, how) {
   items.sort((a, b) => (how === 'filmed' ? String(a.filmed).localeCompare(String(b.filmed)) || natural(a.file, b.file) : natural(a.file, b.file)));
 }
 
+// The files no picture could be made from, which keep their names, for the person to check.
+function noPictureLine(rows, copying) {
+  const none = rows.filter((r) => r.none);
+  if (!none.length) return '';
+  const list = none.slice(0, 10).map((r) => `row ${r.n} (${r.current})`).join(', ');
+  return `${none.length} file(s) keep their names${copying ? ' and are not copied' : ''}, because no picture could be made from them; they may be damaged: ${list}${none.length > 10 ? ' ...' : ''}.`;
+}
+
 function report(rows, problems, found) {
   const named = rows.filter((r) => r.newName).length;
-  const described = rows.filter((r) => r.what).length;
-  console.log(`${named} of ${rows.length} files have a new name; ${described} have a description.`);
-  const nextDesc = rows.find((r) => !r.what);
-  const nextName = rows.find((r) => !r.newName);
+  const described = rows.filter((r) => r.what && !r.none).length;
+  const none = rows.filter((r) => r.none).length;
+  console.log(`${named} of ${rows.length - none} files have a new name; ${described} have a description.`);
+  if (none) console.log(`${noPictureLine(rows)} Do not name or describe them.`);
+  const nextDesc = rows.find((r) => !r.what && !r.none);
+  const nextName = rows.find((r) => !r.newName && !r.none);
   if (nextDesc) console.log(`Next file without a description: row ${nextDesc.n} (${nextDesc.current}).`);
   if (nextName && (!nextDesc || named)) console.log(`Next file without a name: row ${nextName.n} (${nextName.current}).`);
   if (found.length) {
@@ -784,11 +800,12 @@ async function scan(args) {
   const folder = footageFolder(args);
   const work = workFolder(args, folder);
   const old = path.join(work, STATE_FILE);
-  let prevOrder = null, prevCopies = null;
+  let prevOrder = null, prevCopies = null, prevNone = new Set();
   if (fs.existsSync(old)) {
     const prev = JSON.parse(fs.readFileSync(old, 'utf8'));
     if (path.resolve(prev.folder) !== folder) throw new Error(`The work folder ${work} belongs to ${prev.folder}. Give another one with --work.`);
     prevOrder = prev.items.map((it) => it.file).join('\n');
+    prevNone = new Set(prev.items.filter((it) => it.noPicture).map((it) => it.file.toLowerCase()));
     if (prev.copies) prevCopies = { copies: prev.copies, first: prev.first || 0 };
   }
   const files = listFiles(folder, Boolean(args.subfolders), work);
@@ -803,13 +820,14 @@ async function scan(args) {
     it.seconds = null;
     if (it.kind === 'video') {
       const p = await probe(abs);
-      if (!p.readable) unreadable.push(it.file);
+      if (!p.readable) { unreadable.push(it.file); it.noPicture = true; }
       it.seconds = p.seconds;
       if (p.filmed) it.filmed = p.filmed;
     } else {
       const taken = photoTaken(abs);
       if (taken) it.filmed = taken;
     }
+    if (prevNone.has(it.file.toLowerCase())) it.noPicture = true; // pictures clears it once one is made
   });
   const byFilmed = args.order === 'filmed';
   sortItems(items, byFilmed ? 'filmed' : 'name');
@@ -839,7 +857,7 @@ async function scan(args) {
   if (leftAlone.length) {
     console.log(`${leftAlone.length} other file(s) share a name with a clip (${kindsOf(leftAlone)}) but are not camera files, so they keep their names: ${leftAlone.slice(0, 10).join(', ')}${leftAlone.length > 10 ? ' ...' : ''}`);
   }
-  if (unreadable.length) console.log(`Could not read ${unreadable.length} file(s): ${unreadable.slice(0, 10).join(', ')}${unreadable.length > 10 ? ' ...' : ''}`);
+  if (unreadable.length) console.log(`Could not read ${unreadable.length} file(s), so no picture can be made from them and they keep their names; they may be damaged: ${unreadable.slice(0, 10).join(', ')}${unreadable.length > 10 ? ' ...' : ''}`);
   console.log(`Numbered in the order ${byFilmed ? 'they were filmed' : 'of their current names'}.`);
   console.log(`List: ${path.join(work, LIST_FILE)}`);
   if (!items.length) console.log(`No ${args.photos ? 'clips or photos' : 'clips'} were found${args.subfolders ? '' : ' (subfolders were not searched; add --subfolders to include them)'}.`);
@@ -882,6 +900,22 @@ async function pictures(args) {
   console.log(`Pictures: ${made} made, ${kept} already there${failed.length ? `, ${failed.length} could not be made` : ''} (${secs} s).`);
   console.log(`Folder: ${path.join(work, 'pictures')}. Each picture is named "<row number> <file name>.jpg"; a clip's picture shows a frame from the start, middle and end, left to right.`);
   for (const f of failed) console.log(`- Row ${f.it.n} ${f.it.file}: ${f.error}`);
+  if (failed.length) console.log(`Without a picture, a name or description would be a guess, so ${failed.length === 1 ? 'this file keeps its name' : 'these files keep their names'}${state.copies ? ' and will not be copied' : ''}. Do not name or describe ${failed.length === 1 ? 'it' : 'them'}; tell the person which ${failed.length === 1 ? 'file it is' : 'files they are'}, as ${failed.length === 1 ? 'it' : 'they'} may be damaged.`);
+  const failedNs = new Set(failed.map((f) => f.it.n));
+  let marks = 0;
+  for (const it of sel) {
+    const item = state.items[it.n - 1];
+    const none = failedNs.has(it.n);
+    if (Boolean(item.noPicture) === none) continue;
+    if (none) item.noPicture = true; else delete item.noPicture;
+    marks++;
+  }
+  if (marks) {
+    fs.writeFileSync(path.join(work, STATE_FILE), JSON.stringify(state, null, 1));
+    const rows = loadRows(work, state);
+    finishRows(rows, state.first || 0);
+    writeList(work, state, rows);
+  }
   if (printPaths) {
     for (const it of sel) {
       const p = picturePath(work, it.n, it.file);
@@ -898,12 +932,14 @@ function addRows(args, write) {
   const problems = [];
   const batch = path.join(work, BATCH_FILE);
   const batchNs = new Set();
+  const refused = [];
   let added = 0;
   if (write && fs.existsSync(batch)) {
     for (const cells of parseTable(fs.readFileSync(batch, 'utf8'))) {
       const n = Number(cells[0]);
       const r = rows[n - 1];
       if (!r) { problems.push(`batch.md has a row ${n}, but the list has ${rows.length} rows.`); continue; }
+      if (r.none) { refused.push(`row ${n} (${r.current})`); continue; }
       let rest = cells.slice(1);
       if (rest.length >= 3 && rest[0].toLowerCase() === r.current.toLowerCase()) rest = rest.slice(1);
       const [newName = '', use = '', ...what] = rest;
@@ -921,6 +957,7 @@ function addRows(args, write) {
     writeList(work, state, rows);
     if (fs.existsSync(batch)) fs.writeFileSync(batch, '');
     console.log(`Added ${added} row(s) to ${path.join(work, LIST_FILE)}.`);
+    if (refused.length) console.log(`Not added: ${refused.join(', ')}. No picture could be made from ${refused.length === 1 ? 'this file' : 'these files'}, so a name or description would be a guess; leave ${refused.length === 1 ? 'it' : 'them'} out of batch.md.`);
   }
   report(rows, problems, found);
 }
@@ -1172,7 +1209,7 @@ function copyRenamed(args, folder, work, state, rows, dest) {
   const mains = new Set(state.items.map((it) => it.file));
   const fileOps = plan.filter((op) => mains.has(op.from));
   const extra = plan.length - fileOps.length;
-  const unnamed = rows.filter((r) => !r.newName).length;
+  const unnamed = rows.filter((r) => !r.newName && !r.none).length;
   const bytes = plan.reduce((s, op) => s + op.size, 0);
   const clones = clonesOn(dest, folder);
   const free = freeSpace(dest);
@@ -1185,6 +1222,7 @@ function copyRenamed(args, folder, work, state, rows, dest) {
     console.log(`Ready to copy ${fileOps.length} file(s)${extra ? ` and ${extra} camera file(s) that share their names` : ''} into ${dest}, with their new names. The files in ${folder} keep their names.`);
     if (by) console.log(`The copies go into ${useDirs} new folder(s) named after their ${by}.`);
     if (unnamed) console.log(`${unnamed} file(s) have no new name and will not be copied.`);
+    if (noPictureLine(rows, true)) console.log(noPictureLine(rows, true));
     for (const op of fileOps.slice(0, 5)) console.log(`  ${op.from} -> ${path.relative(dest, op.to)}`);
     console.log(clones
       ? `Space: this drive can make copies that share their data with the files (APFS clones), so the copies take almost no extra space. ${sizeText(free)} free.`
@@ -1228,6 +1266,7 @@ function copyRenamed(args, folder, work, state, rows, dest) {
   }
   const used = Math.max(0, freeBefore - freeSpace(dest));
   console.log(`Copied ${fileOps.length} file(s)${extra ? ` and ${extra} camera file(s) that share their names` : ''} into ${dest}, with their new names. The files in ${folder} were not changed.`);
+  if (noPictureLine(rows, true)) console.log(noPictureLine(rows, true));
   if (useDirs) console.log(`Made ${useDirs} folder(s) named after their ${by}.`);
   console.log(`The copies took ${used < 0.05 * bytes ? `almost no extra space (${sizeText(used)})` : `${sizeText(used)} of space`} on the drive.`);
   console.log(`Log of every change: ${logPath}`);
@@ -1247,12 +1286,13 @@ function rename(args) {
   const { plan, problems, madeDirs } = planRenames(folder, state, rows, by);
   const mains = new Set(state.items.map((it) => it.file));
   const fileOps = plan.filter((op) => mains.has(op.from));
-  const unnamed = rows.filter((r) => !r.newName).length;
+  const unnamed = rows.filter((r) => !r.newName && !r.none).length;
   if (args['dry-run'] || problems.length) {
     console.log(`${args['dry-run'] ? 'Dry run. ' : ''}Nothing has been renamed.`);
     console.log(`Ready to rename ${fileOps.length} file(s)${plan.length > fileOps.length ? ` and ${plan.length - fileOps.length} file(s) that share their names` : ''} in ${folder}.`);
     if (by) console.log(`Files go into ${madeDirs.size} new folder(s) named after their ${by}.`);
     if (unnamed) console.log(`${unnamed} file(s) have no new name and will keep their names.`);
+    if (noPictureLine(rows)) console.log(noPictureLine(rows));
     for (const op of fileOps.slice(0, 5)) console.log(`  ${op.from} -> ${op.to}`);
     if (problems.length) {
       console.log(`Problems (${problems.length}); fix these first:`);
@@ -1287,6 +1327,7 @@ function rename(args) {
     return;
   }
   console.log(`Renamed ${fileOps.length} file(s)${plan.length > fileOps.length ? ` and ${plan.length - fileOps.length} file(s) that share their names` : ''} in ${folder}.`);
+  if (noPictureLine(rows)) console.log(noPictureLine(rows));
   if (madeDirs.size) console.log(`Made ${madeDirs.size} folder(s) named after their ${by}.`);
   console.log(`Log of every change: ${logPath}`);
   const lib = libraryPath(args);

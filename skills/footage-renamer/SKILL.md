@@ -31,6 +31,7 @@ The person checks twice: first a word list drawn from their footage, then the wh
 
 - Change nothing in the footage folder until the person has approved the word list and then the whole list of new names. Then rename or copy only with the script, which logs every change so it can be undone. With copies, the footage folder is never changed.
 - Describe each file from its picture. Do not guess from file names, dates or folder names.
+- If no picture could be made from a file, do not name or describe it. The script keeps its name, leaves it out of any copies, and marks it in rename-list.md. Tell the person which files these are, as they may be damaged.
 - You need to see images. If you cannot open image files, stop and tell the person that this workflow needs a model that can see pictures (in DeepSeek Harness, choose DeepSeek-V4.1-Flash).
 - If you cannot read or change the files in the footage folder, tell the person to open you in the folder that holds it, and stop. If you cannot write to the folder for the copies, tell the person, and ask them to let you or to choose another folder.
 - Write the words, uses and descriptions in the language the person wrote the request in.
@@ -63,7 +64,7 @@ Do not leave this message out, even though you go straight on: the next steps ta
 
 ## 3. Make the pictures
 
-Run `pictures` on the folder. It makes one small picture per file in the work folder's pictures folder: for a clip, a frame from the start, middle and end, side by side; for a photo, a small copy. For hundreds of clips it can take a few minutes. It skips pictures that are already there, so you can run it again if it stops.
+Run `pictures` on the folder. It makes one small picture per file in the work folder's pictures folder: for a clip, a frame from the start, middle and end, side by side; for a photo, a small copy. For hundreds of clips it can take a few minutes. It skips pictures that are already there, so you can run it again if it stops. If it says a picture could not be made from a file, leave that file out of batch.md from now on.
 
 ## 4. Describe every file, 30 at a time
 
@@ -140,6 +141,7 @@ Then run `words` on the folder. It lists any words in the new names that are not
 
 - tells them the list is in rename-list.md (give the full path), shows its first 10 rows, and asks them to read it and tell you what to change, or change it in the file themselves;
 - names any words that are not on the word list they approved, with their rows;
+- names any files that keep their names because no picture could be made from them, and says they may be damaged, so they can check them;
 - for copies, tells them from the dry run's Space line how much space the copies take and how much the drive has free.
 
 If they change their mind about copies, run `copies` again with their new answer, or with `no`; it renumbers the list if it has to, so tell them if the numbers changed. If they change their mind about the order, run `order` again, with `filmed` or `name`, and tell them the numbers changed.
