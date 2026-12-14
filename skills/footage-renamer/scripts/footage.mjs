@@ -63,12 +63,14 @@ const HELP = `footage.mjs: helper for the footage-renamer skill.
       no name is taken twice. no: rename the files where they are (the
       default). Prints how much space the copies take; on a Mac's APFS drive
       they share their data with the files and take almost none.
-  node footage.mjs rename <folder> [--dry-run] [--folders]
+  node footage.mjs rename <folder> [--dry-run] [--folders subject|place|action|use]
       Rename the files as rename-list.md says (or copy them, if copies chose
       a folder), log every change, and save the words of the new names to
       the word library, with their notes from the word list. It checks the
       free space before copying, and never overwrites a file.
-      --folders also puts each file into a folder named after its use.
+      --folders also puts each file into a folder named after one part of
+      its new name: its subject, place, action or use (use, if no part is
+      given). With copies, these folders go inside the folder for the copies.
   node footage.mjs undo <folder>
       Undo the latest rename: put back the old names, or remove the copies
       (only those whose original is still there).
@@ -80,7 +82,7 @@ you give --library <path>.`;
 
 // ---------- small helpers ----------
 
-const VALUE_FLAGS = new Set(['work', 'order', 'sample', 'from', 'to', 'library', 'log', 'jobs']);
+const VALUE_FLAGS = new Set(['work', 'order', 'sample', 'from', 'to', 'library', 'log', 'jobs', 'folders']);
 
 function parseArgs(argv) {
   const out = { _: [] };
@@ -88,7 +90,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const key = a.slice(2);
-      if (VALUE_FLAGS.has(key) && argv[i + 1] !== undefined) out[key] = argv[++i];
+      if (VALUE_FLAGS.has(key) && argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) out[key] = argv[++i];
       else out[key] = true;
     } else out._.push(a);
   }
@@ -211,7 +213,7 @@ function clonesOn(dir, from) {
   return mounts.some((l) => l.startsWith(`${dev} on `) && /\(apfs[,)]/.test(l));
 }
 
-// The highest number in the renamed files already in a folder or its folders per use
+// The highest number in the renamed files already in a folder or the folders inside it (as --folders makes them)
 // (Subject_Place_Action_Use_007...), so new numbers can start after it.
 function highestNumber(dir) {
   let top = 0;
@@ -1034,6 +1036,21 @@ function copies(args) {
   if (earlier.length) console.log(`These files were copied before (${earlier.join(', ')}). Copying again makes another copy of each.`);
 }
 
+// Folders after renaming are named after one part of the new names, the one the person chose:
+// Subject_Place_Action_Use_number.
+const FOLDER_PARTS = ['subject', 'place', 'action', 'use'];
+function folderPart(args) {
+  if (!args.folders) return '';
+  const by = args.folders === true ? 'use' : String(args.folders).trim().toLowerCase();
+  if (!FOLDER_PARTS.includes(by)) throw new Error(`--folders takes one part of the names: subject, place, action or use (not "${args.folders}").`);
+  return by;
+}
+function folderName(r, by) {
+  if (by === 'use' && r.use) return cleanWords(r.use).replace(/_/g, '-');
+  const words = cleanWords(r.newName).split('_');
+  return words.length === FOLDER_PARTS.length ? words[FOLDER_PARTS.indexOf(by)] : '';
+}
+
 function planRenames(folder, state, rows, folders) {
   const plan = [];
   const problems = [];
@@ -1047,8 +1064,8 @@ function planRenames(folder, state, rows, folders) {
     const dir = path.dirname(it.file);
     let destDir = dir;
     if (folders) {
-      const f = cleanWords(r.use || r.newName.split('_')[3] || '').replace(/_/g, '-');
-      if (!f) { problems.push(`Row ${r.n}: no use to name its folder after.`); continue; }
+      const f = folderName(r, folders);
+      if (!f) { problems.push(`Row ${r.n}: its new name has no ${folders} to name its folder after.`); continue; }
       destDir = path.join(dir, f);
       if (!fs.existsSync(path.join(folder, destDir))) madeDirs.add(destDir);
     }
@@ -1073,7 +1090,7 @@ function planRenames(folder, state, rows, folders) {
   return { plan, problems, madeDirs };
 }
 
-// Like planRenames, but each file is copied into dest (or a folder per use inside it),
+// Like planRenames, but each file is copied into dest (or into folders named after one part of the names, inside it),
 // whichever subfolder it is in now. The op's "to" is a full path.
 function planCopies(folder, state, rows, folders, dest) {
   const plan = [];
@@ -1087,8 +1104,8 @@ function planCopies(folder, state, rows, folders, dest) {
     if (BAD.test(r.newName)) { problems.push(`Row ${r.n}: the new name has a character that file names cannot have.`); continue; }
     let destDir = dest;
     if (folders) {
-      const f = cleanWords(r.use || r.newName.split('_')[3] || '').replace(/_/g, '-');
-      if (!f) { problems.push(`Row ${r.n}: no use to name its folder after.`); continue; }
+      const f = folderName(r, folders);
+      if (!f) { problems.push(`Row ${r.n}: its new name has no ${folders} to name its folder after.`); continue; }
       destDir = path.join(dest, f);
       if (!fs.existsSync(destDir)) madeDirs.add(destDir);
     }
@@ -1110,10 +1127,41 @@ function planCopies(folder, state, rows, folders, dest) {
   return { plan, problems, madeDirs };
 }
 
+// The changes a log holds (each row: old, new, kind).
+const logRows = (logPath) => parseCsv(fs.readFileSync(logPath, 'utf8')).slice(1).filter((r) => r.length >= 2);
+
+// A run that stops before it changes anything removes its log, so undo never picks an empty log
+// over the one from a run that did change something.
+function dropIfEmpty(logPath) {
+  if (logRows(logPath).length) return false;
+  fs.rmSync(logPath, { force: true });
+  return true;
+}
+
+// Make the new folders a rename or copy needs, logging each one. If one cannot be made, stop
+// before any file is touched. pairs: [full path, path as logged].
+function makeFolders(pairs, logPath, doing) {
+  try {
+    for (const [full, logged] of pairs) {
+      fs.mkdirSync(full, { recursive: true });
+      fs.appendFileSync(logPath, csvRow(['', logged, 'folder']));
+    }
+    return true;
+  } catch (e) {
+    console.log(`Stopped before ${doing} anything: ${e.message}`);
+    if (e.code === 'EPERM' || e.code === 'EACCES') console.log(`Writing to that folder is not allowed. Get permission to write there${doing === 'copying' ? ', or choose another folder for the copies' : ''}.`);
+    if (dropIfEmpty(logPath)) console.log('Nothing was changed.');
+    else console.log(`The folders made so far are in ${logPath}; "node footage.mjs undo" removes them. No file was changed.`);
+    process.exitCode = 1;
+    return false;
+  }
+}
+
 // rename, after copies chose a folder: the files keep their names, and a renamed copy
 // of each goes into that folder, so an editing project that uses them keeps working.
 function copyRenamed(args, folder, work, state, rows, dest) {
-  const { plan, problems, madeDirs } = planCopies(folder, state, rows, Boolean(args.folders), dest);
+  const by = folderPart(args);
+  const { plan, problems, madeDirs } = planCopies(folder, state, rows, by, dest);
   const mains = new Set(state.items.map((it) => it.file));
   const fileOps = plan.filter((op) => mains.has(op.from));
   const extra = plan.length - fileOps.length;
@@ -1128,7 +1176,7 @@ function copyRenamed(args, folder, work, state, rows, dest) {
   if (args['dry-run'] || problems.length) {
     console.log(`${args['dry-run'] ? 'Dry run. ' : ''}Nothing has been copied; the files are as they were.`);
     console.log(`Ready to copy ${fileOps.length} file(s)${extra ? ` and ${extra} camera file(s) that share their names` : ''} into ${dest}, with their new names. The files in ${folder} keep their names.`);
-    if (args.folders) console.log(`The copies go into ${useDirs} new folder(s) named after their use.`);
+    if (by) console.log(`The copies go into ${useDirs} new folder(s) named after their ${by}.`);
     if (unnamed) console.log(`${unnamed} file(s) have no new name and will not be copied.`);
     for (const op of fileOps.slice(0, 5)) console.log(`  ${op.from} -> ${path.relative(dest, op.to)}`);
     console.log(clones
@@ -1145,10 +1193,7 @@ function copyRenamed(args, folder, work, state, rows, dest) {
   const rel = (p) => path.relative(folder, p);
   const logPath = freePath(path.join(work, `rename-log ${stamp()}.csv`));
   fs.writeFileSync(logPath, csvRow(['old', 'new', 'kind']));
-  for (const d of [...madeDirs].sort()) {
-    fs.mkdirSync(d, { recursive: true });
-    fs.appendFileSync(logPath, csvRow(['', rel(d), 'folder']));
-  }
+  if (!makeFolders([...madeDirs].sort().map((d) => [d, rel(d)]), logPath, 'copying')) return;
   const freeBefore = free;
   let done = 0, copied = 0, part = '';
   try {
@@ -1169,13 +1214,14 @@ function copyRenamed(args, folder, work, state, rows, dest) {
   } catch (e) {
     if (part) fs.rmSync(part, { force: true });
     console.log(`Stopped after ${done} of ${plan.length} copies: ${e.message}`);
-    console.log(`Every copy so far is in ${logPath}; "node footage.mjs undo" removes them. The files in ${folder} were not changed.`);
+    if (dropIfEmpty(logPath)) console.log('Nothing was changed.');
+    else console.log(`Every copy so far is in ${logPath}; "node footage.mjs undo" removes them. The files in ${folder} were not changed.`);
     process.exitCode = 1;
     return;
   }
   const used = Math.max(0, freeBefore - freeSpace(dest));
   console.log(`Copied ${fileOps.length} file(s)${extra ? ` and ${extra} camera file(s) that share their names` : ''} into ${dest}, with their new names. The files in ${folder} were not changed.`);
-  if (useDirs) console.log(`Made ${useDirs} folder(s) named after their use.`);
+  if (useDirs) console.log(`Made ${useDirs} folder(s) named after their ${by}.`);
   console.log(`The copies took ${used < 0.05 * bytes ? `almost no extra space (${sizeText(used)})` : `${sizeText(used)} of space`} on the drive.`);
   console.log(`Log of every change: ${logPath}`);
   const lib = libraryPath(args);
@@ -1190,14 +1236,15 @@ function rename(args) {
   const rows = loadRows(work, state);
   finishRows(rows, state.first || 0);
   if (state.copies) return copyRenamed(args, folder, work, state, rows, state.copies.to);
-  const { plan, problems, madeDirs } = planRenames(folder, state, rows, Boolean(args.folders));
+  const by = folderPart(args);
+  const { plan, problems, madeDirs } = planRenames(folder, state, rows, by);
   const mains = new Set(state.items.map((it) => it.file));
   const fileOps = plan.filter((op) => mains.has(op.from));
   const unnamed = rows.filter((r) => !r.newName).length;
   if (args['dry-run'] || problems.length) {
     console.log(`${args['dry-run'] ? 'Dry run. ' : ''}Nothing has been renamed.`);
     console.log(`Ready to rename ${fileOps.length} file(s)${plan.length > fileOps.length ? ` and ${plan.length - fileOps.length} file(s) that share their names` : ''} in ${folder}.`);
-    if (args.folders) console.log(`Files go into ${madeDirs.size} new folder(s) named after their use.`);
+    if (by) console.log(`Files go into ${madeDirs.size} new folder(s) named after their ${by}.`);
     if (unnamed) console.log(`${unnamed} file(s) have no new name and will keep their names.`);
     for (const op of fileOps.slice(0, 5)) console.log(`  ${op.from} -> ${op.to}`);
     if (problems.length) {
@@ -1209,10 +1256,7 @@ function rename(args) {
   }
   const logPath = freePath(path.join(work, `rename-log ${stamp()}.csv`));
   fs.writeFileSync(logPath, csvRow(['old', 'new', 'kind']));
-  for (const d of [...madeDirs].sort()) {
-    fs.mkdirSync(path.join(folder, d), { recursive: true });
-    fs.appendFileSync(logPath, csvRow(['', d, 'folder']));
-  }
+  if (!makeFolders([...madeDirs].sort().map((d) => [path.join(folder, d), d]), logPath, 'renaming')) return;
   let done = 0;
   try {
     for (const op of plan) {
@@ -1230,12 +1274,13 @@ function rename(args) {
     }
   } catch (e) {
     console.log(`Stopped after ${done} of ${plan.length} renames: ${e.message}`);
-    console.log(`Every rename so far is in ${logPath}; "node footage.mjs undo" puts them back.`);
+    if (dropIfEmpty(logPath)) console.log('Nothing was changed.');
+    else console.log(`Every rename so far is in ${logPath}; "node footage.mjs undo" puts them back.`);
     process.exitCode = 1;
     return;
   }
   console.log(`Renamed ${fileOps.length} file(s)${plan.length > fileOps.length ? ` and ${plan.length - fileOps.length} file(s) that share their names` : ''} in ${folder}.`);
-  if (madeDirs.size) console.log(`Made ${madeDirs.size} folder(s) named after their use.`);
+  if (madeDirs.size) console.log(`Made ${madeDirs.size} folder(s) named after their ${by}.`);
   console.log(`Log of every change: ${logPath}`);
   const lib = libraryPath(args);
   const saved = saveWords(lib, rows, loadLibrary(wordListPath(work)));
@@ -1248,10 +1293,11 @@ function undo(args) {
   if (!fs.existsSync(work)) throw new Error(`There is no work folder at ${work}.`);
   const logs = fs.readdirSync(work).filter((f) => /^rename-log .*\.csv$/.test(f) && !/ undone( \(\d+\))?\.csv$/.test(f))
     .sort((a, b) => fs.statSync(path.join(work, a)).mtimeMs - fs.statSync(path.join(work, b)).mtimeMs || natural(a, b));
-  const name = args.log ? path.basename(args.log) : logs[logs.length - 1];
+  // A log with no change in it (left by an older version after a failed run) is passed over.
+  const name = args.log ? path.basename(args.log) : logs.filter((f) => logRows(path.join(work, f)).length).pop();
   if (!name) throw new Error('There is no rename log to undo.');
   const logPath = path.join(work, name);
-  const rows = parseCsv(fs.readFileSync(logPath, 'utf8')).slice(1).filter((r) => r.length >= 2);
+  const rows = logRows(logPath);
   let back = 0, gone = 0;
   const skipped = [];
   const copies = rows.some((r) => r[2] === 'copy' || r[2] === 'part');

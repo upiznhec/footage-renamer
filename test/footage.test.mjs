@@ -170,6 +170,26 @@ test('the whole flow: scan, pictures, add, words, order, rename, undo', { skip }
   r = run(root, 'undo', 'Trip');
   assert.match(r.out, /removed 2 empty folder/);
   assert.deepEqual(fs.readdirSync(clips).sort(), ORIGINAL);
+
+  // Folders can follow any one part of the names. --folders with no part still means use, and it
+  // does not swallow the --dry-run after it.
+  r = run(root, 'rename', 'Trip', '--folders', '--dry-run');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Dry run\..*\n.*\nFiles go into 2 new folder\(s\) named after their use\./);
+  assert.deepEqual(fs.readdirSync(clips).sort(), ORIGINAL, 'a dry run after --folders changes nothing');
+  r = run(root, 'rename', 'Trip', '--folders', 'action');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Made 3 folder\(s\) named after their action\./);
+  assert.ok(fs.existsSync(path.join(clips, 'Still', 'Pattern_Lab_Still_Detail_001.JPG')));
+  assert.ok(fs.existsSync(path.join(clips, 'Moving', 'Pattern_Lab_Moving_Mood_002.MP4')));
+  assert.ok(fs.existsSync(path.join(clips, 'Moving-bars', 'Pattern_Lab_Moving-bars_Detail_004M01.XML')), 'a camera file goes with its clip');
+  r = run(root, 'undo', 'Trip');
+  assert.match(r.out, /removed 3 empty folder/);
+  assert.deepEqual(fs.readdirSync(clips).sort(), ORIGINAL);
+  r = run(root, 'rename', 'Trip', '--folders', 'date');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /--folders takes one part of the names: subject, place, action or use \(not "date"\)/);
+  assert.deepEqual(fs.readdirSync(clips).sort(), ORIGINAL, 'an unknown part changes nothing');
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -294,6 +314,11 @@ test('copies to a chosen folder: numbers go on from the files there, folders per
   r = run(root, 'order', 'Trip', 'name');
   assert.match(listOf(work), /\| 2 \| C0002\.MP4 \| Pattern_Lab_Moving_Mood_043\.MP4 \|/, 'ordering keeps the start number');
 
+  r = run(root, 'rename', 'Trip', '--folders', 'place', '--dry-run');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /The copies go into 1 new folder\(s\) named after their place\./, 'copies can be sorted by another part of the names too');
+  assert.ok(!fs.existsSync(path.join(library, 'Lab')), 'a dry run makes no folder');
+
   r = run(root, 'rename', 'Trip', '--folders');
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(fs.readdirSync(path.join(library, 'Mood')).sort(), ['Pattern_Lab_Moving_Mood_002.MP4', 'Pattern_Lab_Moving_Mood_043.MP4'], 'the earlier file is kept and the new one gets its own number');
@@ -326,5 +351,41 @@ test('rename refuses to overwrite a file that is already there', { skip }, () =>
   assert.ok(fs.existsSync(path.join(clips, 'C0001.MP4')));
   assert.equal(fs.readFileSync(path.join(clips, 'Pattern_Lab_Moving_Detail_001.MP4'), 'utf8'), 'already here');
   assert.ok(!fs.existsSync(path.join(root, 'word-library.md')) || !/Detail_001/.test(fs.readFileSync(path.join(root, 'word-library.md'), 'utf8')));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('a run stopped before it changes anything leaves no log, and undo passes over an empty log', { skip }, () => {
+  const { root, clips, work } = setup();
+  run(root, 'scan', 'Trip');
+  fs.writeFileSync(path.join(work, 'batch.md'), '| 1 | Pattern_Lab_Moving_Detail | Detail | Bars |\n| 2 | Pattern_Lab_Moving_Mood | Mood | Bars |\n');
+  run(root, 'add', 'Trip');
+  const logs = () => fs.readdirSync(work).filter((f) => f.startsWith('rename-log '));
+
+  // A folder for the copies that nobody may write in, as when an agent's sandbox blocks it.
+  const locked = path.join(root, 'Locked');
+  fs.mkdirSync(locked);
+  fs.chmodSync(locked, 0o555);
+  let r = run(root, 'copies', 'Trip', locked);
+  assert.equal(r.code, 0, r.out);
+  r = run(root, 'rename', 'Trip', '--folders');
+  fs.chmodSync(locked, 0o755);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /Stopped before copying anything: .*permission denied/i);
+  assert.match(r.out, /Writing to that folder is not allowed\. Get permission to write there, or choose another folder for the copies\./);
+  assert.match(r.out, /Nothing was changed\./);
+  assert.deepEqual(logs(), [], 'no empty log is left behind');
+  assert.deepEqual(fs.readdirSync(locked), []);
+
+  // Rename where they are; then an empty log, as an older version left after a failed run. Undo passes over it.
+  run(root, 'copies', 'Trip', 'no');
+  r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  const empty = path.join(work, 'rename-log 2099-01-01 00-00-00.csv');
+  fs.writeFileSync(empty, 'old,new,kind\n');
+  const later = new Date(Date.now() + 60000);
+  fs.utimesSync(empty, later, later);
+  r = run(root, 'undo', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fs.readdirSync(clips).sort(), ORIGINAL, 'undo uses the log that holds the renames');
   fs.rmSync(root, { recursive: true, force: true });
 });
