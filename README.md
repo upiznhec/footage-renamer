@@ -6,8 +6,9 @@ Rename a folder of video clips with an AI agent, so that every file name says wh
 - **You check the words first**: you don't need a word list of your own. After looking at every clip, the agent drafts one from your footage (subjects, places, actions and uses) for you to change or approve, and names the files with it.
 - **The same words every time**: the words of the names you approve are saved in a word library, `word-library.md`. Next time the agent starts the word list from it and reuses a saved word whenever it means the same thing (Grass again rather than Lawn), so a file search finds every clip of it, across projects. New words are still allowed; the library guides the names, it does not limit them.
 - **Nothing changes until you say OK**: after the word list, you see the whole list of new names, with a sentence on what each clip shows, and choose whether the numbers follow the filming order and whether each kind of shot goes into its own folder.
-- **Files stay together**: files that share a name with a clip (a camera's .XML, .SRT, .LRF or .THM file, or a RAW photo next to its JPG) are renamed with it.
-- **Undo**: every change is logged, and one command puts the old names back.
+- **Files stay together**: files that a camera saves next to a clip under the same name (an .XML, .SRT, .LRF or .THM file, or a RAW photo next to its JPG) are renamed with it. Other files with the same name, such as a music track, keep their names.
+- **Copies, if you prefer**: the agent can leave your files as they are and put renamed copies in a new folder or one you choose, with the clips from every subfolder together. No name is taken twice: in a folder that already has renamed files, the numbers start after the highest one.
+- **Undo**: every change is logged, and one command puts the old names back, or removes the copies.
 - **Your footage stays on your computer.** The agent looks only at the small pictures the script makes; your agent app sends those to its model.
 
 ## How to start
@@ -18,10 +19,15 @@ Open your agent (Claude Code, Codex or DeepSeek Harness, with a model that can s
 Use the footage renamer at https://github.com/upiznhec/footage-renamer. If it isn't in this folder yet, download it here first. Then follow skills/footage-renamer/SKILL.md.
 
 Rename my clips.
-Which folder: [the folder that holds the clips, e.g., Busan trip]
+Which folder: [paste the path of the folder that holds your clips]
 Photos too: [yes / no]
+Renamed copies: [a folder's path / new folder / no. Copies leave your files unchanged but can take as much disk space as your clips; with no, your files themselves are renamed]
 Anything else: [e.g., also rename the clips in its subfolders, or leave this blank]
 ```
+
+To copy a folder's path on a Mac, right-click the folder in Finder, hold the Option key, and choose Copy "Busan trip" as Pathname. On Windows, right-click it in File Explorer and choose Copy as path (on Windows 10, hold Shift while you right-click). Quotation marks around the path are fine.
+
+With renamed copies, your files keep their names and places, so an editing project that uses them keeps working, and the clips from every subfolder end up together in one folder. Give a folder's path to put the copies in that folder, such as a footage library you keep: if it already has renamed files, the new numbers start after its highest one, so no name is taken twice. Or write new folder to put them in a new folder next to your footage folder, such as "Busan trip (renamed)". The agent tells you how much disk space the copies need before copying, and stops if the drive doesn't have enough. On a Mac's own drive (APFS), copies on that same drive share their data with your files and take almost no extra space; on another drive, a memory card or most external drives, they take as much space as the clips.
 
 Your word library, `word-library.md`, is saved in the folder you opened the agent in. Next time, open the agent in the same folder (keeping each shoot in its own folder inside it), so new names use the same words.
 

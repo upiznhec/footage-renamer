@@ -18,6 +18,8 @@ const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const VIDEO = new Set(['.mp4', '.mov', '.m4v', '.mts', '.m2ts', '.avi', '.mkv', '.webm', '.mxf', '.3gp', '.wmv', '.mpg', '.mpeg']);
 const PHOTO = new Set(['.jpg', '.jpeg', '.png', '.heic', '.heif', '.webp', '.tif', '.tiff', '.gif', '.bmp']);
 const RAW = new Set(['.dng', '.arw', '.cr2', '.cr3', '.nef', '.raf', '.orf', '.rw2']);
+// Files that a camera, drone or phone saves next to a clip or photo under the same name.
+const SIDECAR = new Set(['.srt', '.lrf', '.lrv', '.thm', '.xml', '.xmp', '.aae']);
 const FRAME_BOX = 360; // each frame of a clip's picture fits in a 360 x 360 box
 const PHOTO_BOX = 600; // a photo's picture fits in a 600 x 600 box
 const STATE_FILE = 'files.json';
@@ -52,13 +54,24 @@ const HELP = `footage.mjs: helper for the footage-renamer skill.
   node footage.mjs order <folder> filmed|name
       Number the files in the order they were filmed, or of their current
       names. The words of the new names stay; the numbers follow the order.
+  node footage.mjs copies <folder> new|<path>|no
+      Choose what rename does. new: leave the files as they are and put a
+      renamed copy of each file in the list, whichever subfolder it is in,
+      in one new folder next to the footage folder, "<folder> (renamed)".
+      <path>: put the copies in that folder instead (made if missing). If it
+      already has renamed files, the numbers start after its highest one, so
+      no name is taken twice. no: rename the files where they are (the
+      default). Prints how much space the copies take; on a Mac's APFS drive
+      they share their data with the files and take almost none.
   node footage.mjs rename <folder> [--dry-run] [--folders]
-      Rename the files as rename-list.md says, log every change, and save
-      the words of the new names to the word library, with their notes from
-      the word list.
-      --folders also moves each file into a folder named after its use.
+      Rename the files as rename-list.md says (or copy them, if copies chose
+      a folder), log every change, and save the words of the new names to
+      the word library, with their notes from the word list. It checks the
+      free space before copying, and never overwrites a file.
+      --folders also puts each file into a folder named after its use.
   node footage.mjs undo <folder>
-      Put back the names from the latest log.
+      Undo the latest rename: put back the old names, or remove the copies
+      (only those whose original is still there).
 
 The work folder is "renaming <folder name>" in the current folder, unless
 you give --work <path>. A folder's word list is word-list.md in its work
@@ -162,6 +175,70 @@ function sameFile(a, b) {
     const x = fs.statSync(a), y = fs.statSync(b);
     return x.ino === y.ino && x.dev === y.dev;
   } catch { return false; }
+}
+
+// ---------- copies in a new folder ----------
+
+const SPARE = 1e9; // leave this much free on the drive after copying
+const COPIES = ' (renamed)'; // the new folder is "<footage folder> (renamed)"
+
+// Next to the footage folder, on the same drive; inside it when the footage folder is a whole drive.
+function copyFolder(folder) {
+  const name = `${path.basename(folder)}${COPIES}`;
+  const parent = path.dirname(folder);
+  try { if (parent !== folder && fs.statSync(parent).dev === fs.statSync(folder).dev) return path.join(parent, name); } catch { /* use the folder itself */ }
+  return path.join(folder, name);
+}
+
+function freeSpace(dir) {
+  let d = dir;
+  while (!fs.existsSync(d)) d = path.dirname(d);
+  const s = fs.statfsSync(d);
+  return s.bavail * s.bsize;
+}
+
+// On a Mac's APFS drive, a copy can share its data with the original (a clone) and so
+// take almost no extra space, but only on the drive the original is on.
+function clonesOn(dir, from) {
+  if (process.platform !== 'darwin') return false;
+  let d = dir;
+  while (!fs.existsSync(d)) d = path.dirname(d);
+  try { if (fs.statSync(d).dev !== fs.statSync(from).dev) return false; } catch { return false; } // clones stay on one drive
+  const df = spawnSync('df', ['-P', d], { encoding: 'utf8' });
+  const dev = String(df.stdout || '').trim().split('\n').pop().split(/\s+/)[0];
+  if (!dev) return false;
+  const mounts = String(spawnSync('mount', [], { encoding: 'utf8' }).stdout || '').split('\n');
+  return mounts.some((l) => l.startsWith(`${dev} on `) && /\(apfs[,)]/.test(l));
+}
+
+// The highest number in the renamed files already in a folder or its folders per use
+// (Subject_Place_Action_Use_007...), so new numbers can start after it.
+function highestNumber(dir) {
+  let top = 0;
+  const look = (d, depth) => {
+    let ents = [];
+    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      if (e.name.startsWith('.')) continue;
+      if (e.isDirectory()) { if (depth < 1) look(path.join(d, e.name), depth + 1); continue; }
+      const m = /^(?:[^_]+_){4}(\d{3,})(?!\d)/.exec(e.name);
+      if (m) top = Math.max(top, Number(m[1]));
+    }
+  };
+  look(dir, 0);
+  return top;
+}
+
+// A clone only works on the same APFS drive; cp -c fails rather than copy across drives.
+function copyOne(src, dst, clone) {
+  if (process.platform === 'darwin') {
+    const r = spawnSync('/bin/cp', clone ? ['-c', '-p', src, dst] : ['-p', src, dst], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(String(r.stderr || 'cp did not finish').trim());
+  } else {
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+    const st = fs.statSync(src);
+    fs.utimesSync(dst, st.atime, st.mtime);
+  }
 }
 
 // ---------- ffmpeg ----------
@@ -319,9 +396,24 @@ async function makePicture(abs, item, out) {
 
 // ---------- the work folder ----------
 
+// A path as a person may paste it: in quotation marks, or starting with ~.
+function givenPath(p) {
+  let t = String(p).trim().replace(/^(["'])(.*)\1$/, '$2');
+  if (t === '~' || t.startsWith('~/') || t.startsWith('~\\')) t = path.join(os.homedir(), t.slice(1));
+  return path.resolve(t);
+}
+
+// The real path, even where the folder does not exist yet or is reached through a link.
+function realPath(p) {
+  const rest = [];
+  let d = path.resolve(p);
+  while (!fs.existsSync(d) && path.dirname(d) !== d) { rest.unshift(path.basename(d)); d = path.dirname(d); }
+  return path.join(fs.realpathSync(d), ...rest);
+}
+
 function footageFolder(args) {
   if (!args._[1]) throw new Error('Give the footage folder, for example: node footage.mjs scan "Busan trip"');
-  const folder = path.resolve(args._[1]);
+  const folder = givenPath(args._[1]);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new Error(`There is no folder at ${folder}`);
   return folder;
 }
@@ -351,7 +443,7 @@ function listFiles(root, subfolders, work) {
       if (ent.name.startsWith('.')) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
-        if (!subfolders || ent.name.startsWith('_') || ent.name === 'footage-renamer' || ent.name.startsWith('renaming ')) continue;
+        if (!subfolders || ent.name.startsWith('_') || ent.name === 'footage-renamer' || ent.name.startsWith('renaming ') || ent.name.endsWith(COPIES)) continue;
         if (path.resolve(full) === work) continue;
         walk(full);
       } else if (ent.isFile()) out.push(path.relative(root, full));
@@ -361,9 +453,11 @@ function listFiles(root, subfolders, work) {
   return out;
 }
 
-// Files that share a name with a clip (an .SRT, .LRF, .THM or a RAW next to a JPG,
-// Sony's C0001M01.XML, an .xmp) move with it, so they stay together.
-function buildItems(files, withPhotos) {
+// Files that a camera saves next to a clip under the same name (an .SRT, .LRF, .THM,
+// .XML or .xmp, a RAW next to a JPG, Sony's C0001M01.XML) move with it, so they stay
+// together. Other files with the same name, such as a music track or slides, keep
+// their names; they are added to leftAlone.
+function buildItems(files, withPhotos, leftAlone = []) {
   const byDir = new Map();
   for (const f of files) {
     const d = path.dirname(f);
@@ -391,8 +485,11 @@ function buildItems(files, withPhotos) {
       if (!mains.length) continue;
       mains.forEach((m) => taken.add(m));
       const rest = members.filter((f) => !mains.includes(f));
-      rest.forEach((f) => taken.add(f));
-      mains.forEach((m, i) => pending.push({ file: m, kind: kindOf(m), companions: i === 0 ? rest : [] }));
+      const fromCamera = (f) => kindOf(f) !== 'other' || SIDECAR.has(path.extname(f).toLowerCase());
+      const going = rest.filter(fromCamera);
+      going.forEach((f) => taken.add(f));
+      leftAlone.push(...rest.filter((f) => !fromCamera(f)));
+      mains.forEach((m, i) => pending.push({ file: m, kind: kindOf(m), companions: i === 0 ? going : [] }));
     }
     for (const it of pending) {
       const base = path.basename(it.file, path.extname(it.file));
@@ -628,11 +725,11 @@ function checkRows(rows) {
   return problems;
 }
 
-function finishRows(rows) {
-  const width = Math.max(3, String(rows.length).length);
+function finishRows(rows, first = 0) {
+  const width = Math.max(3, String(rows.length + first).length);
   for (const r of rows) {
     const words = r.newName ? cleanWords(r.newName) : '';
-    r.newName = words ? `${words}_${pad(r.n, width)}${r.ext}` : '';
+    r.newName = words ? `${words}_${pad(r.n + first, width)}${r.ext}` : '';
     if (words && !r.use) r.use = words.split('_')[3] || '';
   }
 }
@@ -678,14 +775,16 @@ async function scan(args) {
   const folder = footageFolder(args);
   const work = workFolder(args, folder);
   const old = path.join(work, STATE_FILE);
-  let prevOrder = null;
+  let prevOrder = null, prevCopies = null;
   if (fs.existsSync(old)) {
     const prev = JSON.parse(fs.readFileSync(old, 'utf8'));
     if (path.resolve(prev.folder) !== folder) throw new Error(`The work folder ${work} belongs to ${prev.folder}. Give another one with --work.`);
     prevOrder = prev.items.map((it) => it.file).join('\n');
+    if (prev.copies) prevCopies = { copies: prev.copies, first: prev.first || 0 };
   }
   const files = listFiles(folder, Boolean(args.subfolders), work);
-  const items = buildItems(files, Boolean(args.photos));
+  const leftAlone = [];
+  const items = buildItems(files, Boolean(args.photos), leftAlone);
   const unreadable = [];
   await pool(items, 6, async (it) => {
     const abs = path.join(folder, it.file);
@@ -707,8 +806,9 @@ async function scan(args) {
   sortItems(items, byFilmed ? 'filmed' : 'name');
   fs.mkdirSync(work, { recursive: true });
   const state = { folder, made: new Date().toISOString(), options: { photos: Boolean(args.photos), subfolders: Boolean(args.subfolders), order: byFilmed ? 'filmed' : 'name' }, items };
+  if (prevCopies) { state.copies = prevCopies.copies; state.first = prevCopies.first; } // set by the copies command
   const keep = fs.existsSync(path.join(work, LIST_FILE)) ? loadRows(work, state) : emptyRows(state);
-  finishRows(keep);
+  finishRows(keep, state.first || 0);
   fs.writeFileSync(old, JSON.stringify(state, null, 1));
   writeList(work, state, keep);
   if (prevOrder !== null && prevOrder !== items.map((it) => it.file).join('\n')) {
@@ -723,9 +823,12 @@ async function scan(args) {
   console.log(`Folder: ${folder}`);
   console.log(`Work folder: ${work}`);
   console.log(`Found ${videos.length} clip(s), ${duration(seconds)} in all${args.photos ? `, and ${photos} photo(s)` : ''}; ${sizeText(bytes)}.`);
+  const kindsOf = (list) => [...new Set(list.map((c) => path.extname(c).toUpperCase() || '(no ending)'))].join(', ');
   if (companions.length) {
-    const kinds = [...new Set(companions.map((c) => path.extname(c).toUpperCase() || '(no ending)'))].join(', ');
-    console.log(`${companions.length} file(s) share a name with a clip (${kinds}); each will be renamed with its clip.`);
+    console.log(`${companions.length} camera file(s) share a name with a clip (${kindsOf(companions)}); each will be renamed with its clip.`);
+  }
+  if (leftAlone.length) {
+    console.log(`${leftAlone.length} other file(s) share a name with a clip (${kindsOf(leftAlone)}) but are not camera files, so they keep their names: ${leftAlone.slice(0, 10).join(', ')}${leftAlone.length > 10 ? ' ...' : ''}`);
   }
   if (unreadable.length) console.log(`Could not read ${unreadable.length} file(s): ${unreadable.slice(0, 10).join(', ')}${unreadable.length > 10 ? ' ...' : ''}`);
   console.log(`Numbered in the order ${byFilmed ? 'they were filmed' : 'of their current names'}.`);
@@ -802,7 +905,7 @@ function addRows(args, write) {
       added++;
     }
   }
-  finishRows(rows);
+  finishRows(rows, state.first || 0);
   problems.push(...checkRows(rows));
   const found = newWords(rows, batchNs, [loadLibrary(libraryPath(args)), loadLibrary(wordListPath(work))]);
   if (write) {
@@ -823,8 +926,9 @@ function words(args) {
   if (!args._[1]) return;
   const folder = footageFolder(args);
   const work = workFolder(args, folder);
-  const rows = loadRows(work, loadState(work, folder));
-  finishRows(rows);
+  const state = loadState(work, folder);
+  const rows = loadRows(work, state);
+  finishRows(rows, state.first || 0);
   const list = loadLibrary(wordListPath(work));
   if (list.found) {
     console.log(`Word list for this folder: ${list.path}`);
@@ -874,7 +978,7 @@ function order(args) {
   const changed = before !== state.items.map((it) => it.file).join('\n');
   const byName = new Map(rows.map((r) => [r.current.toLowerCase(), r]));
   const sorted = state.items.map((it, i) => ({ ...byName.get(it.file.toLowerCase()), n: i + 1 }));
-  finishRows(sorted);
+  finishRows(sorted, state.first || 0);
   fs.writeFileSync(path.join(work, STATE_FILE), JSON.stringify(state, null, 1));
   writeList(work, state, sorted);
   console.log(`Numbered in the order ${how === 'filmed' ? 'the files were filmed' : 'of their current names'}${changed ? '' : ' (this was already the order)'}. The words of the new names stay the same; only the numbers follow the new order.`);
@@ -882,6 +986,52 @@ function order(args) {
     fs.rmSync(path.join(work, 'pictures'), { recursive: true, force: true });
     console.log('The pictures were removed because their row numbers changed; run pictures again if you need them.');
   }
+}
+
+// copies <folder> new|<path>|no: where rename puts the files. Leaving the files as they
+// are and copying them keeps an editing project that uses them working, and gathers
+// files from many subfolders in one place. The choice is kept in files.json.
+function copies(args) {
+  const folder = footageFolder(args);
+  const work = workFolder(args, folder);
+  const state = loadState(work, folder);
+  const rows = loadRows(work, state);
+  const how = args._.slice(2).join(' ').trim();
+  if (!how) throw new Error('Say where the copies go: node footage.mjs copies <folder> new (or a folder\'s path, or no)');
+  const before = state.first || 0;
+  if (/^(no|none|off)$/i.test(how)) {
+    delete state.copies; state.first = 0;
+    finishRows(rows, 0);
+    fs.writeFileSync(path.join(work, STATE_FILE), JSON.stringify(state, null, 1));
+    writeList(work, state, rows);
+    console.log(`No copies: rename will rename the files in ${folder} where they are.${before ? ' The numbers start at 1 again.' : ''}`);
+    return;
+  }
+  const dest = realPath(/^new( folder)?$/i.test(how) ? copyFolder(folder) : givenPath(how));
+  const inside = path.relative(realPath(folder), dest);
+  if (!inside || (!inside.startsWith('..') && !path.isAbsolute(inside))) {
+    throw new Error(`The copies can't go into the footage folder itself or a folder inside it (${dest}). Choose a folder outside ${folder}, or new.`);
+  }
+  if (fs.existsSync(dest) && !fs.statSync(dest).isDirectory()) throw new Error(`${dest} is a file, not a folder.`);
+  const first = fs.existsSync(dest) ? highestNumber(dest) : 0;
+  state.copies = { to: dest };
+  state.first = first;
+  finishRows(rows, first);
+  fs.writeFileSync(path.join(work, STATE_FILE), JSON.stringify(state, null, 1));
+  writeList(work, state, rows);
+  const bytes = state.items.reduce((sum, it) => sum + it.size, 0);
+  const clones = clonesOn(dest, folder);
+  const free = freeSpace(dest);
+  console.log(`Copies: rename will leave the files in ${folder} as they are and put a renamed copy of each in ${dest}${fs.existsSync(dest) ? '' : ' (a new folder)'}.`);
+  if (first) console.log(`${dest} already has renamed files numbered up to ${first}, so the new numbers start at ${first + 1}; no name is taken twice.`);
+  else if (before) console.log('The numbers start at 1 again.');
+  console.log(clones
+    ? `Space: this drive can make copies that share their data with the files (APFS clones), so the copies take almost no extra space. ${sizeText(free)} free.`
+    : `Space: the copies take up to ${sizeText(bytes)}; the drive has ${sizeText(free)} free.`);
+  if (!clones && bytes + SPARE > free) console.log('That is not enough space (keep about 1 GB spare). Free up space, choose another folder, or rename the files where they are.');
+  const earlier = fs.readdirSync(work).filter((f) => /^rename-log .*\.csv$/.test(f) && !/ undone/.test(f))
+    .filter((f) => parseCsv(fs.readFileSync(path.join(work, f), 'utf8')).some((r) => r[2] === 'copy'));
+  if (earlier.length) console.log(`These files were copied before (${earlier.join(', ')}). Copying again makes another copy of each.`);
 }
 
 function planRenames(folder, state, rows, folders) {
@@ -923,12 +1073,123 @@ function planRenames(folder, state, rows, folders) {
   return { plan, problems, madeDirs };
 }
 
+// Like planRenames, but each file is copied into dest (or a folder per use inside it),
+// whichever subfolder it is in now. The op's "to" is a full path.
+function planCopies(folder, state, rows, folders, dest) {
+  const plan = [];
+  const problems = [];
+  const madeDirs = new Set();
+  const targets = new Map();
+  if (!fs.existsSync(dest)) madeDirs.add(dest);
+  for (const r of rows) {
+    if (!r.newName) continue;
+    const it = state.items[r.n - 1];
+    if (BAD.test(r.newName)) { problems.push(`Row ${r.n}: the new name has a character that file names cannot have.`); continue; }
+    let destDir = dest;
+    if (folders) {
+      const f = cleanWords(r.use || r.newName.split('_')[3] || '').replace(/_/g, '-');
+      if (!f) { problems.push(`Row ${r.n}: no use to name its folder after.`); continue; }
+      destDir = path.join(dest, f);
+      if (!fs.existsSync(destDir)) madeDirs.add(destDir);
+    }
+    const base = path.basename(it.file, path.extname(it.file));
+    const newBase = r.newName.slice(0, -r.ext.length);
+    const ops = [{ from: it.file, to: path.join(destDir, r.newName), row: r.n }];
+    for (const c of it.companions) ops.push({ from: c, to: path.join(destDir, newBase + path.basename(c).slice(base.length)), row: r.n });
+    for (const op of ops) {
+      const src = path.join(folder, op.from);
+      if (!fs.existsSync(src)) { problems.push(`Row ${op.row}: ${op.from} is not there any more. Was it renamed or moved? Run scan again.`); continue; }
+      const key = op.to.toLowerCase();
+      if (targets.has(key)) { problems.push(`Row ${op.row}: ${path.relative(dest, op.to)} is also the new name in row ${targets.get(key)}.`); continue; }
+      targets.set(key, op.row);
+      if (fs.existsSync(op.to)) { problems.push(`Row ${op.row}: a file called ${path.relative(path.dirname(dest), op.to)} is already there.`); continue; }
+      op.size = fs.statSync(src).size;
+      plan.push(op);
+    }
+  }
+  return { plan, problems, madeDirs };
+}
+
+// rename, after copies chose a folder: the files keep their names, and a renamed copy
+// of each goes into that folder, so an editing project that uses them keeps working.
+function copyRenamed(args, folder, work, state, rows, dest) {
+  const { plan, problems, madeDirs } = planCopies(folder, state, rows, Boolean(args.folders), dest);
+  const mains = new Set(state.items.map((it) => it.file));
+  const fileOps = plan.filter((op) => mains.has(op.from));
+  const extra = plan.length - fileOps.length;
+  const unnamed = rows.filter((r) => !r.newName).length;
+  const bytes = plan.reduce((s, op) => s + op.size, 0);
+  const clones = clonesOn(dest, folder);
+  const free = freeSpace(dest);
+  if (!clones && bytes + SPARE > free) {
+    problems.push(`Not enough space: the copies need ${sizeText(bytes)}, and the drive has ${sizeText(free)} free (keep about 1 GB spare). Free up space, choose another folder for the copies, or rename the files where they are instead.`);
+  }
+  const useDirs = [...madeDirs].filter((d) => d !== dest).length;
+  if (args['dry-run'] || problems.length) {
+    console.log(`${args['dry-run'] ? 'Dry run. ' : ''}Nothing has been copied; the files are as they were.`);
+    console.log(`Ready to copy ${fileOps.length} file(s)${extra ? ` and ${extra} camera file(s) that share their names` : ''} into ${dest}, with their new names. The files in ${folder} keep their names.`);
+    if (args.folders) console.log(`The copies go into ${useDirs} new folder(s) named after their use.`);
+    if (unnamed) console.log(`${unnamed} file(s) have no new name and will not be copied.`);
+    for (const op of fileOps.slice(0, 5)) console.log(`  ${op.from} -> ${path.relative(dest, op.to)}`);
+    console.log(clones
+      ? `Space: this drive can make copies that share their data with the files (APFS clones), so the copies take almost no extra space. ${sizeText(free)} free.`
+      : `Space: the copies take ${sizeText(bytes)}; the drive has ${sizeText(free)} free.`);
+    if (!clones && bytes > 20e9) console.log('Copying this much can take many minutes. Let the command run until it finishes.');
+    if (problems.length) {
+      console.log(`Problems (${problems.length}); fix these first:`);
+      for (const p of problems.slice(0, 40)) console.log(`- ${p}`);
+      process.exitCode = 2;
+    } else console.log('Problems: none.');
+    return;
+  }
+  const rel = (p) => path.relative(folder, p);
+  const logPath = freePath(path.join(work, `rename-log ${stamp()}.csv`));
+  fs.writeFileSync(logPath, csvRow(['old', 'new', 'kind']));
+  for (const d of [...madeDirs].sort()) {
+    fs.mkdirSync(d, { recursive: true });
+    fs.appendFileSync(logPath, csvRow(['', rel(d), 'folder']));
+  }
+  const freeBefore = free;
+  let done = 0, copied = 0, part = '';
+  try {
+    for (const op of plan) {
+      if (!clones && op.size + SPARE > freeSpace(dest)) throw new Error(`the drive is nearly full (${sizeText(freeSpace(dest))} free)`);
+      part = `${op.to}.part`;
+      fs.rmSync(part, { force: true });
+      fs.appendFileSync(logPath, csvRow([op.from, rel(part), 'part'])); // a copy in progress, so undo can clear it
+      copyOne(path.join(folder, op.from), part, clones);
+      if (fs.existsSync(op.to)) throw new Error(`a file called ${path.relative(dest, op.to)} appeared while copying`);
+      fs.renameSync(part, op.to);
+      part = '';
+      fs.appendFileSync(logPath, csvRow([op.from, rel(op.to), 'copy']));
+      done++;
+      copied += op.size;
+      if (done % 25 === 0 && done < plan.length) console.log(`Copied ${done} of ${plan.length} (${sizeText(copied)} of ${sizeText(bytes)})`);
+    }
+  } catch (e) {
+    if (part) fs.rmSync(part, { force: true });
+    console.log(`Stopped after ${done} of ${plan.length} copies: ${e.message}`);
+    console.log(`Every copy so far is in ${logPath}; "node footage.mjs undo" removes them. The files in ${folder} were not changed.`);
+    process.exitCode = 1;
+    return;
+  }
+  const used = Math.max(0, freeBefore - freeSpace(dest));
+  console.log(`Copied ${fileOps.length} file(s)${extra ? ` and ${extra} camera file(s) that share their names` : ''} into ${dest}, with their new names. The files in ${folder} were not changed.`);
+  if (useDirs) console.log(`Made ${useDirs} folder(s) named after their use.`);
+  console.log(`The copies took ${used < 0.05 * bytes ? `almost no extra space (${sizeText(used)})` : `${sizeText(used)} of space`} on the drive.`);
+  console.log(`Log of every change: ${logPath}`);
+  const lib = libraryPath(args);
+  const saved = saveWords(lib, rows, loadLibrary(wordListPath(work)));
+  console.log(saved ? `Saved ${saved} new word(s) from these names to the word library: ${lib}` : `The word library already had every word in these names: ${lib}`);
+}
+
 function rename(args) {
   const folder = footageFolder(args);
   const work = workFolder(args, folder);
   const state = loadState(work, folder);
   const rows = loadRows(work, state);
-  finishRows(rows);
+  finishRows(rows, state.first || 0);
+  if (state.copies) return copyRenamed(args, folder, work, state, rows, state.copies.to);
   const { plan, problems, madeDirs } = planRenames(folder, state, rows, Boolean(args.folders));
   const mains = new Set(state.items.map((it) => it.file));
   const fileOps = plan.filter((op) => mains.has(op.from));
@@ -991,10 +1252,24 @@ function undo(args) {
   if (!name) throw new Error('There is no rename log to undo.');
   const logPath = path.join(work, name);
   const rows = parseCsv(fs.readFileSync(logPath, 'utf8')).slice(1).filter((r) => r.length >= 2);
-  let back = 0;
+  let back = 0, gone = 0;
   const skipped = [];
+  const copies = rows.some((r) => r[2] === 'copy' || r[2] === 'part');
   for (const [oldRel, newRel, kind] of [...rows].reverse()) {
     if (kind === 'folder') continue;
+    if (kind === 'part') { fs.rmSync(path.join(folder, newRel), { force: true }); continue; } // a copy that did not finish
+    if (kind === 'copy') {
+      // Remove a copy only while its original is still there, so it is never the last one.
+      const copy = path.join(folder, newRel), original = path.join(folder, oldRel);
+      const show = (p) => path.relative(path.dirname(folder), p);
+      if (!fs.existsSync(copy)) { skipped.push(`${show(copy)} is not there`); continue; }
+      let same = false;
+      try { same = fs.statSync(original).size === fs.statSync(copy).size; } catch { /* the original is gone */ }
+      if (!same) { skipped.push(`kept ${show(copy)}: its original ${show(original)} is not there or has changed, so this copy may be the only one`); continue; }
+      fs.rmSync(copy);
+      gone++;
+      continue;
+    }
     const src = path.join(folder, newRel), dst = path.join(folder, oldRel);
     if (!fs.existsSync(src)) { skipped.push(`${newRel} is not there`); continue; }
     if (fs.existsSync(dst) && !sameFile(src, dst)) { skipped.push(`${oldRel} already exists`); continue; }
@@ -1007,13 +1282,14 @@ function undo(args) {
     back++;
   }
   let removed = 0;
-  for (const [, dirRel, kind] of rows) {
+  for (const [, dirRel, kind] of [...rows].reverse()) { // inner folders before the folder that holds them
     if (kind !== 'folder') continue;
     const d = path.join(folder, dirRel);
     try { if (fs.readdirSync(d).length === 0) { fs.rmdirSync(d); removed++; } } catch { /* already gone */ }
   }
   fs.renameSync(logPath, freePath(logPath.replace(/\.csv$/, ' undone.csv')));
-  console.log(`Put back the old names of ${back} file(s)${removed ? ` and removed ${removed} empty folder(s)` : ''}.`);
+  if (copies) console.log(`Removed ${gone} copied file(s)${removed ? ` and ${removed} empty folder(s)` : ''}. The files in ${folder} were not changed.`);
+  else console.log(`Put back the old names of ${back} file(s)${removed ? ` and removed ${removed} empty folder(s)` : ''}.`);
   const lib = libraryPath(args);
   if (fs.existsSync(lib)) console.log(`The words that renaming saved are still in the word library (${lib}); remove any the person does not want.`);
   if (skipped.length) {
@@ -1034,6 +1310,7 @@ try {
     case 'status': addRows(args, false); break;
     case 'words': words(args); break;
     case 'order': order(args); break;
+    case 'copies': copies(args); break;
     case 'rename': rename(args); break;
     case 'undo': undo(args); break;
     default: console.log(HELP);

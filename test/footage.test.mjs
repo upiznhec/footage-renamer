@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../skills/footage-renamer/scripts/footage.mjs');
 const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0;
 const skip = !hasFfmpeg && 'ffmpeg is not installed';
-const ORIGINAL = ['C0001.MP4', 'C0001M01.XML', 'C0002.MP4', 'DJI_0003.MP4', 'DJI_0003.SRT', 'IMG_0004.JPG', 'notes.txt'];
+const ORIGINAL = ['C0001.MP4', 'C0001M01.XML', 'C0002.MP4', 'C0002.WAV', 'DJI_0003.MP4', 'DJI_0003.SRT', 'IMG_0004.JPG', 'notes.txt'];
 
 // Give a JPEG an EXIF "taken" date, as a camera would.
 function withTakenDate(file, when, zone) {
@@ -48,6 +48,7 @@ function setup({ library = true } = {}) {
   spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240', '-frames:v', '1', path.join(clips, 'IMG_0004.JPG')]);
   withTakenDate(path.join(clips, 'IMG_0004.JPG'), '2026:03:29 05:12:00', '+00:00');
   fs.writeFileSync(path.join(clips, 'notes.txt'), 'keep me');
+  fs.writeFileSync(path.join(clips, 'C0002.WAV'), 'a music track that happens to share a clip\'s name');
   if (library) {
     fs.writeFileSync(path.join(root, 'word-library.md'),
       '# Word library\n\n## Subjects\n- Pattern\n\n## Places\n- Lab\n\n## Actions\n- Moving\n\n## Uses\n- Detail\n- Mood\n');
@@ -68,7 +69,8 @@ test('the whole flow: scan, pictures, add, words, order, rename, undo', { skip }
   let r = run(root, 'scan', 'Trip');
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /Found 3 clip\(s\)/);
-  assert.match(r.out, /2 file\(s\) share a name/);
+  assert.match(r.out, /2 camera file\(s\) share a name with a clip \(\.XML, \.SRT\)|2 camera file\(s\) share a name with a clip \(\.SRT, \.XML\)/);
+  assert.match(r.out, /1 other file\(s\) share a name with a clip \(\.WAV\) but are not camera files, so they keep their names: C0002\.WAV/);
   r = run(root, 'scan', 'Trip', '--photos');
   assert.match(r.out, /and 1 photo\(s\)/);
 
@@ -143,6 +145,7 @@ test('the whole flow: scan, pictures, add, words, order, rename, undo', { skip }
   r = run(root, 'rename', 'Trip');
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(fs.readdirSync(clips).sort(), [
+    'C0002.WAV',
     'Pattern_Lab_Moving-bars_Detail_004.MP4',
     'Pattern_Lab_Moving-bars_Detail_004M01.XML',
     'Pattern_Lab_Moving_Mood_002.MP4',
@@ -201,6 +204,113 @@ test('the first renaming makes the word library', { skip }, () => {
     '- B-roll',
     '',
   ].join('\n'));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('copies new: rename leaves the files alone and puts renamed copies in a new folder', { skip }, () => {
+  const { root, clips, work } = setup();
+  fs.mkdirSync(path.join(clips, 'Day 2'));
+  fs.renameSync(path.join(clips, 'C0002.MP4'), path.join(clips, 'Day 2', 'C0002.MP4'));
+  const before = fs.readdirSync(clips).sort();
+  let r = run(root, 'scan', 'Trip', '--photos', '--subfolders');
+  assert.equal(r.code, 0, r.out);
+  fs.writeFileSync(path.join(work, 'batch.md'), [
+    '| 1 | Pattern_Lab_Moving_Detail | Detail | Bars |',
+    '| 2 | Pattern_Lab_Moving_Mood | Mood | Bars |',
+    '| 3 | Pattern_Lab_Moving_Mood | Mood | Bars |',
+    '| 4 | Pattern_Lab_Still_Detail | Detail | Bars |',
+  ].join('\n'));
+  r = run(root, 'add', 'Trip');
+  assert.match(r.out, /Problems: none/, r.out);
+  const copies = path.join(root, 'Trip (renamed)');
+  r = run(root, 'copies', 'Trip', 'new');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /leave the files in .*Trip as they are and put a renamed copy of each in .*Trip \(renamed\) \(a new folder\)/);
+  assert.match(r.out, /Space: /);
+  assert.ok(!fs.existsSync(copies), 'choosing makes nothing yet');
+
+  r = run(root, 'rename', 'Trip', '--dry-run');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Ready to copy 4 file\(s\) and 2 camera file\(s\) that share their names into .*Trip \(renamed\)/);
+  assert.match(r.out, /Space: /);
+  assert.ok(!fs.existsSync(copies), 'a dry run makes nothing');
+
+  r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /The files in .* were not changed/);
+  assert.deepEqual(fs.readdirSync(clips).sort(), before, 'the files keep their names and places');
+  assert.deepEqual(fs.readdirSync(copies).sort(), [
+    'Pattern_Lab_Moving_Detail_001.MP4',
+    'Pattern_Lab_Moving_Detail_001M01.XML',
+    'Pattern_Lab_Moving_Mood_002.MP4',
+    'Pattern_Lab_Moving_Mood_003.MP4',
+    'Pattern_Lab_Moving_Mood_003.SRT',
+    'Pattern_Lab_Still_Detail_004.JPG',
+  ], 'copies from every subfolder sit together, with their camera files and not the music track');
+  assert.equal(fs.statSync(path.join(copies, 'Pattern_Lab_Moving_Mood_002.MP4')).size, fs.statSync(path.join(clips, 'Day 2', 'C0002.MP4')).size);
+  assert.ok(fs.existsSync(path.join(root, 'word-library.md')));
+
+  r = run(root, 'scan', 'Trip', '--photos', '--subfolders');
+  assert.match(r.out, /Found 3 clip\(s\)/, 'a later scan does not count the copies');
+  assert.match(listOf(work), /\| 1 \| C0001\.MP4 \| Pattern_Lab_Moving_Detail_001\.MP4 \|/, 'a later scan keeps the choice and the names');
+
+  fs.writeFileSync(path.join(copies, 'Pattern_Lab_Moving_Detail_001.MP4'), 'changed by the person');
+  r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 2, 'copying again does not overwrite the copies');
+  assert.match(r.out, /is already there/);
+  r = run(root, 'copies', 'Trip', 'new');
+  assert.match(r.out, /These files were copied before/);
+
+  r = run(root, 'undo', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Removed 5 copied file\(s\)\. The files in .* were not changed/);
+  assert.match(r.out, /kept Trip \(renamed\)\/Pattern_Lab_Moving_Detail_001\.MP4: its original Trip\/C0001\.MP4 is not there or has changed/, 'a copy the person changed is kept');
+  assert.deepEqual(fs.readdirSync(copies), ['Pattern_Lab_Moving_Detail_001.MP4']);
+  assert.deepEqual(fs.readdirSync(clips).sort(), before);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('copies to a chosen folder: numbers go on from the files there, folders per use, and undo', { skip }, () => {
+  const { root, clips, work } = setup();
+  run(root, 'scan', 'Trip');
+  fs.writeFileSync(path.join(work, 'batch.md'), '| 1 | Pattern_Lab_Moving_Detail | Detail | Bars |\n| 2 | Pattern_Lab_Moving_Mood | Mood | Bars |\n');
+  run(root, 'add', 'Trip');
+  // A library from an earlier shoot, with a name this shoot would also get.
+  const library = path.join(root, 'Footage library');
+  fs.mkdirSync(path.join(library, 'Mood'), { recursive: true });
+  fs.writeFileSync(path.join(library, 'Mood', 'Pattern_Lab_Moving_Mood_002.MP4'), 'an earlier shoot');
+  fs.writeFileSync(path.join(library, 'Sea_Beach_Waves_Mood_041.MP4'), 'an earlier shoot');
+  fs.writeFileSync(path.join(library, 'notes 2024_08_15.txt'), 'not a renamed file');
+
+  let r = run(root, 'copies', 'Trip', path.join(clips, 'Inside'));
+  assert.notEqual(r.code, 0, 'copies cannot go inside the footage folder');
+  assert.match(r.out, /can't go into the footage folder itself or a folder inside it/);
+
+  r = run(root, 'copies', 'Trip', `"${library}"`);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /already has renamed files numbered up to 41, so the new numbers start at 42/);
+  assert.match(listOf(work), /\| 1 \| C0001\.MP4 \| Pattern_Lab_Moving_Detail_042\.MP4 \|/);
+  assert.match(listOf(work), /\| 2 \| C0002\.MP4 \| Pattern_Lab_Moving_Mood_043\.MP4 \|/);
+  r = run(root, 'order', 'Trip', 'name');
+  assert.match(listOf(work), /\| 2 \| C0002\.MP4 \| Pattern_Lab_Moving_Mood_043\.MP4 \|/, 'ordering keeps the start number');
+
+  r = run(root, 'rename', 'Trip', '--folders');
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fs.readdirSync(path.join(library, 'Mood')).sort(), ['Pattern_Lab_Moving_Mood_002.MP4', 'Pattern_Lab_Moving_Mood_043.MP4'], 'the earlier file is kept and the new one gets its own number');
+  assert.ok(fs.existsSync(path.join(library, 'Detail', 'Pattern_Lab_Moving_Detail_042.MP4')));
+  assert.ok(fs.existsSync(path.join(clips, 'C0002.MP4')), 'the files keep their names');
+
+  fs.rmSync(path.join(clips, 'C0002.MP4')); // the person deleted an original after copying
+  r = run(root, 'undo', 'Trip');
+  assert.match(r.out, /Removed 2 copied file\(s\) and 1 empty folder\(s\)/, 'the clip and the camera file saved next to it');
+  assert.match(r.out, /kept Footage library\/Mood\/Pattern_Lab_Moving_Mood_043\.MP4: its original Trip\/C0002\.MP4 is not there/);
+  assert.ok(fs.existsSync(path.join(library, 'Mood', 'Pattern_Lab_Moving_Mood_043.MP4')), 'the only copy left is kept');
+  assert.ok(!fs.existsSync(path.join(library, 'Detail')), 'the emptied use folder it made is removed');
+  assert.ok(fs.existsSync(path.join(library, 'Mood', 'Pattern_Lab_Moving_Mood_002.MP4')), 'files that were there before are not touched');
+
+  r = run(root, 'copies', 'Trip', 'no');
+  assert.match(r.out, /rename will rename the files in .* where they are\. The numbers start at 1 again/);
+  assert.match(listOf(work), /\| 1 \| C0001\.MP4 \| Pattern_Lab_Moving_Detail_001\.MP4 \|/);
   fs.rmSync(root, { recursive: true, force: true });
 });
 

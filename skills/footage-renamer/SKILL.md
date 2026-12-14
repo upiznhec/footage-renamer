@@ -1,6 +1,6 @@
 ---
 name: footage-renamer
-description: Renames a folder of video clips, and photos if asked, so that each file name says what is in the shot and what it is good for in an edit (Subject_Place_Action_Use_001). The agent looks at three frames of every clip, drafts a word list from the footage for the person to check, names every file with those words, shows the whole list of new names for a second check, renames only after an OK, keeps the approved words for next time, and can undo. Use when someone wants to rename, tag, sort or organize their footage, clips or photos.
+description: Renames a folder of video clips, and photos if asked, so that each file name says what is in the shot and what it is good for in an edit (Subject_Place_Action_Use_001). The agent looks at three frames of every clip, drafts a word list from the footage for the person to check, names every file with those words, shows the whole list of new names for a second check, renames only after an OK (or, if asked, leaves the files as they are and puts renamed copies in another folder), keeps the approved words for next time, and can undo. Use when someone wants to rename, tag, sort or organize their footage, clips or photos.
 ---
 
 # Footage renamer
@@ -23,14 +23,16 @@ Camera file names such as C8042.MP4 say nothing about the shot. After this, ever
 
 A clip often belongs to more than one kind, so sorting clips into one folder per kind works badly. A name like this can be found by any of its words, with a file search on the computer or in cloud storage.
 
+If "Renamed copies" in the request gives a folder's path or says new folder, their files keep their names and places, and a renamed copy of each goes into that folder, or into a new folder next to the footage folder, "<folder name> (renamed)". The files in its subfolders are included, and their copies sit together. An editing project that uses the files keeps working. If the folder already has renamed files, the new numbers start after its highest one, so no name is taken twice. The copies can take as much space again as the footage; on a Mac's APFS drive, copies on the same drive share their data with the files and take almost no extra space.
+
 The person checks twice: first a word list drawn from their footage, then the whole list of new names. They need no word list of their own. The words of the names they approve are kept in a word library, word-library.md, and later word lists start from it, so the same thing gets the same word in every project and one search finds all of it.
 
 ## Rules
 
-- Change nothing in the footage folder until the person has approved the word list and then the whole list of new names. Then rename only with the script, which logs every change so it can be undone.
+- Change nothing in the footage folder until the person has approved the word list and then the whole list of new names. Then rename or copy only with the script, which logs every change so it can be undone. With copies, the footage folder is never changed.
 - Describe each file from its picture. Do not guess from file names, dates or folder names.
 - You need to see images. If you cannot open image files, stop and tell the person that this workflow needs a model that can see pictures (in DeepSeek Harness, choose DeepSeek-V4.1-Flash).
-- If you cannot read or change the files in the footage folder, tell the person to open you in the folder that holds it, and stop.
+- If you cannot read or change the files in the footage folder, tell the person to open you in the folder that holds it, and stop. If you cannot write to the folder for the copies, tell the person, and ask them to let you or to choose another folder.
 - Write the words, uses and descriptions in the language the person wrote the request in.
 
 ## 1. Get ready
@@ -44,15 +46,20 @@ The word library is word-library.md in the folder you were opened in. If the per
 
 ## 2. Count the footage
 
-Run `scan` on the folder in "Which folder". Add `--photos` if "Photos too" says yes, and `--subfolders` if "Anything else" asks for clips in subfolders too.
+Run `scan` on the folder in "Which folder". It may be a name or a full path, perhaps in quotation marks; pass it as it is. Add `--photos` if "Photos too" says yes. Add `--subfolders` if "Anything else" asks for clips in subfolders too, or if "Renamed copies" gives a folder's path or says new folder and they did not say to leave the subfolders out: their clips may be spread over subfolders, and the copies from every subfolder then sit together in one folder.
 
-scan makes a work folder here named "renaming <folder name>" and prints what it found. Tell the person, in one short message:
+Then, if "Renamed copies" gives a folder's path, run `copies` on the footage folder with that path after it; if it says new folder, run `copies` with `new`. It prints where the copies will go, the number the new names start from, and how much space the copies take. rename then copies instead of renaming.
+
+scan makes a work folder here named "renaming <folder name>" and prints what it found. Before you make any pictures, send the person one short message that says:
 
 - how many clips (and photos) there are, and their total length;
 - what happens next: you will look at three frames of each clip, then show them a word list to check, then name every file and show them the whole list before anything changes;
-- that if an editing project (Premiere Pro, CapCut, DaVinci Resolve and so on) already uses these clips, renaming them will make the project lose track of them, so they should tell you if that is the case.
+- if they asked for copies: that their files will stay as they are, where the renamed copies will go (give the full path), and how much space they take, as copies printed; if the numbers start above 1, say why;
+- if they did not: that if an editing project (Premiere Pro, CapCut, DaVinci Resolve and so on) already uses these clips, renaming them will make the project lose track of them, so they should tell you if that is the case, and that you can put renamed copies in a new folder, or one they choose, instead.
 
-Then go on.
+If "Renamed copies" is missing or blank, ask in step 7, with the other questions.
+
+Do not leave this message out, even though you go straight on: the next steps take several minutes, and the person should know the count, and what will happen to their files, before they start. Then go on to step 3 without waiting for a reply.
 
 ## 3. Make the pictures
 
@@ -128,20 +135,22 @@ When every file has a name, run `words` on the folder. It lists any words in the
 - names any words that are not on the word list they approved, with their rows;
 - asks two questions, leaving out any that "Anything else" already answered:
   1. Should the numbers follow the order the clips were filmed, or stay in the order of the current file names?
-  2. After renaming, should each kind of shot go into its own folder, one per use (such as Mood or Detail), or should all the files stay together in this folder?
+  2. After renaming, should each kind of shot go into its own folder, one per use (such as Mood or Detail), or should all the files stay together in this folder? For copies, ask whether the copies should go into one folder per use inside the folder for the copies, or all sit together in it.
+
+If they asked for copies, run `rename` with `--dry-run` before you send this message, and tell them, from its Space line, how much space the copies take and how much the drive has free. If they change their mind about copies, run `copies` again with their new answer, or with `no`; it renumbers the list if it has to, so tell them if the numbers changed.
 
 Make their changes through batch.md and add. If they changed the file themselves, run `add` once to check their changes. If they change a word, change it in word-list.md too, so that the word library gets it with its note. If they want the filming order, run `order` on the folder with `filmed` after it: the words of the names stay the same, and the numbers follow the order the files were filmed. Tell them what changed, and wait for their OK to rename.
 
 ## 8. Rename
 
 1. Run `rename` with `--dry-run`. If it lists problems, fix them and tell the person what you changed.
-2. Run `rename`, with `--folders` if they want one folder per use. It renames each file together with any file that shares its name (such as a camera's .XML, .SRT, .LRF or .THM file), so they stay together, and logs every change in the work folder. It then adds the words of the new names, with their notes from the word list, to the word library.
-3. Tell them how many files were renamed, where the log is, and that you can put the old names back if they ask. Tell them the words of these names are now in their word library (give its full path), so next time the same things get the same words; they can remove a word from word-library.md if they don't want it used again. To keep using it, they should open you in this same folder next time, or tell you where word-library.md is.
+2. Run `rename`, with `--folders` if they want one folder per use. If you ran `copies` with a folder, it copies the files there instead of renaming them. Copying a big folder to another drive, or on a drive that cannot share data (anything but a Mac's APFS drive), can take many minutes: let the command run until it finishes, in the background if your tool stops long commands. If it stops partway, run `undo`, then `rename` again. It renames or copies each file together with the files a camera saves next to it under the same name (such as an .XML, .SRT, .LRF or .THM file), so they stay together; other files with the same name, such as a music track, keep their names. It logs every change in the work folder. It then adds the words of the new names, with their notes from the word list, to the word library.
+3. Tell them how many files were renamed, where the log is, and that you can put the old names back if they ask. For copies, tell them where the folder for the copies is (give its full path), how many files were copied and how much space they took, that their own files were not changed, and that you can remove the copies if they ask. Tell them the words of these names are now in their word library (give its full path), so next time the same things get the same words; they can remove a word from word-library.md if they don't want it used again. To keep using it, they should open you in this same folder next time, or tell you where word-library.md is.
 4. Delete the pictures folder in the work folder. Keep rename-list.md, which with its descriptions works as a catalogue of the footage, word-list.md and the log.
 
 ## Undo
 
-If the person asks for the old names back, run `undo`. It reverses the latest rename from its log. Files that were renamed or moved since then are skipped and listed. The words that renaming saved stay in the word library; tell the person, and remove any they don't want from word-library.md.
+If the person asks to undo the renaming or for the old names back, run `undo`. It reverses the latest rename from its log. Files that were renamed or moved since then are skipped and listed. If the renaming made copies, undo deletes the copies, except any whose original is gone or has changed, since that copy may be the only one; the person's own files, and files that were in that folder before, are not touched. Before you run it for copies, tell them which folder's copies will be deleted and wait for their OK. The words that renaming saved stay in the word library; tell the person, and remove any they don't want from word-library.md.
 
 ## Next time
 
