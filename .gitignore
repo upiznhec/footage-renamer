@@ -1,0 +1,5 @@
+node_modules/
+skills/footage-renamer/node_modules/
+skills/footage-renamer/package.json
+skills/footage-renamer/package-lock.json
+.DS_Store

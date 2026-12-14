@@ -1,0 +1,9 @@
+{
+  "name": "footage-renamer",
+  "version": "0.1.0",
+  "description": "Rename a folder of video clips with an AI agent so every file name says what is in the shot and what it is for, with a list to check first and an undo.",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/footage.test.mjs" }
+}

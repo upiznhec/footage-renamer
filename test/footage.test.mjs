@@ -1,0 +1,195 @@
+// Tests for skills/footage-renamer/scripts/footage.mjs. They make tiny clips with
+// ffmpeg in a temporary folder, so ffmpeg must be installed. Run: npm test
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../skills/footage-renamer/scripts/footage.mjs');
+const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0;
+const skip = !hasFfmpeg && 'ffmpeg is not installed';
+const ORIGINAL = ['C0001.MP4', 'C0001M01.XML', 'C0002.MP4', 'DJI_0003.MP4', 'DJI_0003.SRT', 'IMG_0004.JPG', 'notes.txt'];
+
+// Give a JPEG an EXIF "taken" date, as a camera would.
+function withTakenDate(file, when, zone) {
+  const src = fs.readFileSync(file);
+  const dt = Buffer.from(`${when}\0`, 'latin1');
+  const zn = Buffer.from(`${zone}\0`, 'latin1');
+  const b = Buffer.alloc(56 + dt.length + zn.length);
+  b.write('MM\0*', 0, 'latin1'); b.writeUInt32BE(8, 4);
+  b.writeUInt16BE(1, 8); b.writeUInt16BE(0x8769, 10); b.writeUInt16BE(4, 12); b.writeUInt32BE(1, 14); b.writeUInt32BE(26, 18);
+  b.writeUInt16BE(2, 26);
+  b.writeUInt16BE(0x9003, 28); b.writeUInt16BE(2, 30); b.writeUInt32BE(dt.length, 32); b.writeUInt32BE(56, 36);
+  b.writeUInt16BE(0x9011, 40); b.writeUInt16BE(2, 42); b.writeUInt32BE(zn.length, 44); b.writeUInt32BE(56 + dt.length, 48);
+  dt.copy(b, 56); zn.copy(b, 56 + dt.length);
+  const payload = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), b]);
+  const len = Buffer.alloc(2); len.writeUInt16BE(payload.length + 2);
+  fs.writeFileSync(file, Buffer.concat([src.subarray(0, 2), Buffer.from([0xff, 0xe1]), len, payload, src.subarray(2)]));
+}
+
+function setup({ library = true } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'footage-renamer-'));
+  const clips = path.join(root, 'Trip');
+  fs.mkdirSync(clips);
+  const make = (name, size, secs, filmed) => {
+    const r = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `testsrc=size=${size}:rate=10`, '-t', String(secs),
+      '-pix_fmt', 'yuv420p', '-metadata', `creation_time=${filmed}`, path.join(clips, name)]);
+    assert.equal(r.status, 0, String(r.stderr));
+  };
+  // Taken or filmed in the order IMG_0004, C0002, DJI_0003, C0001; by name the order is C0001, C0002, DJI_0003, IMG_0004.
+  make('C0001.MP4', '320x180', 2, '2026-03-29T05:12:03Z');
+  make('C0002.MP4', '180x320', 2, '2026-03-29T05:12:01Z');
+  make('DJI_0003.MP4', '320x180', 1, '2026-03-29T05:12:02Z');
+  fs.writeFileSync(path.join(clips, 'C0001M01.XML'), '<xml/>');
+  fs.writeFileSync(path.join(clips, 'DJI_0003.SRT'), '1\n');
+  spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240', '-frames:v', '1', path.join(clips, 'IMG_0004.JPG')]);
+  withTakenDate(path.join(clips, 'IMG_0004.JPG'), '2026:03:29 05:12:00', '+00:00');
+  fs.writeFileSync(path.join(clips, 'notes.txt'), 'keep me');
+  if (library) {
+    fs.writeFileSync(path.join(root, 'word-library.md'),
+      '# Word library\n\n## Subjects\n- Pattern\n\n## Places\n- Lab\n\n## Actions\n- Moving\n\n## Uses\n- Detail\n- Mood\n');
+  }
+  return { root, clips, work: path.join(root, 'renaming Trip') };
+}
+
+function run(root, ...args) {
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: root, encoding: 'utf8' });
+  return { code: r.status, out: r.stdout + r.stderr };
+}
+
+const listOf = (work) => fs.readFileSync(path.join(work, 'rename-list.md'), 'utf8');
+
+test('the whole flow: scan, pictures, add, words, order, rename, undo', { skip }, () => {
+  const { root, clips, work } = setup();
+
+  let r = run(root, 'scan', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Found 3 clip\(s\)/);
+  assert.match(r.out, /2 file\(s\) share a name/);
+  r = run(root, 'scan', 'Trip', '--photos');
+  assert.match(r.out, /and 1 photo\(s\)/);
+
+  r = run(root, 'pictures', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /4 made/);
+  assert.equal(fs.readdirSync(path.join(work, 'pictures')).length, 4);
+  r = run(root, 'pictures', 'Trip', '--from', '2', '--to', '3');
+  assert.equal(r.out.trim().split('\n').filter((l) => l.endsWith('.jpg')).length, 2);
+
+  fs.writeFileSync(path.join(work, 'batch.md'), [
+    '| 1 | Pattern_Lab_Moving bars_Detail | Detail | Colour bars |',
+    '| 2 | C0002.MP4 | Pattern_Lab_Moving_Mood_002.MP4 | Mood | Upright bars |',
+    '| 3 | Pattern_Lab_Moving | Mood | Too few parts |',
+    '| 4 | Patterns_Lab_Sitting_Detail | Detail | A word close to one in the library |',
+  ].join('\n'));
+  r = run(root, 'add', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /4 of 4 files have a new name/);
+  assert.match(r.out, /Row 3: the name has 3 part/);
+  assert.match(r.out, /Patterns \(row 4; looks like Pattern\)/, 'a new word close to a library word is pointed out');
+  assert.match(r.out, /Moving-bars \(row 1; looks like Moving\)/, 'a word that starts with a library word is pointed out');
+  assert.doesNotMatch(r.out, /not in the Subjects list/, 'words outside the library are allowed');
+  assert.equal(fs.readFileSync(path.join(work, 'batch.md'), 'utf8'), '');
+  assert.match(listOf(work), /\| 1 \| C0001\.MP4 \| Pattern_Lab_Moving-bars_Detail_001\.MP4 \|/);
+  assert.match(listOf(work), /\| 2 \| C0002\.MP4 \| Pattern_Lab_Moving_Mood_002\.MP4 \|/);
+
+  fs.writeFileSync(path.join(work, 'batch.md'), '| 3 | Pattern_Lab_Moving_Mood | Mood | Short clip |\n| 4 | Pattern_Lab_Still_Detail | Detail | A photo |\n');
+  r = run(root, 'add', 'Trip');
+  assert.match(r.out, /Problems: none/);
+
+  r = run(root, 'words', 'Trip');
+  assert.match(r.out, /Subjects: Pattern\b/);
+  assert.match(r.out, /Actions: Moving-bars \(1\), Still \(1\)/);
+
+  r = run(root, 'order', 'Trip', 'filmed');
+  assert.equal(r.code, 0, r.out);
+  assert.match(listOf(work), /\| 1 \| IMG_0004\.JPG \| Pattern_Lab_Still_Detail_001\.JPG \|/, 'a photo is placed by the date in its EXIF data');
+  assert.match(listOf(work), /\| 2 \| C0002\.MP4 \| Pattern_Lab_Moving_Mood_002\.MP4 \|/, 'the numbers follow the filming order');
+  assert.match(listOf(work), /\| 4 \| C0001\.MP4 \| Pattern_Lab_Moving-bars_Detail_004\.MP4 \|/, 'the words stay with their file');
+  assert.ok(!fs.existsSync(path.join(work, 'pictures')), 'pictures with old row numbers are removed');
+
+  r = run(root, 'rename', 'Trip', '--dry-run');
+  assert.equal(r.code, 0, r.out);
+  assert.ok(fs.existsSync(path.join(clips, 'C0001.MP4')), 'a dry run changes nothing');
+
+  r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fs.readdirSync(clips).sort(), [
+    'Pattern_Lab_Moving-bars_Detail_004.MP4',
+    'Pattern_Lab_Moving-bars_Detail_004M01.XML',
+    'Pattern_Lab_Moving_Mood_002.MP4',
+    'Pattern_Lab_Moving_Mood_003.MP4',
+    'Pattern_Lab_Moving_Mood_003.SRT',
+    'Pattern_Lab_Still_Detail_001.JPG',
+    'notes.txt',
+  ]);
+  assert.match(r.out, /Saved 2 new word\(s\)/);
+  const lib = fs.readFileSync(path.join(root, 'word-library.md'), 'utf8');
+  assert.match(lib, /## Actions\n- Moving\n- Still\n- Moving-bars\n/, 'approved words join their part of the library, in list order');
+  assert.equal(lib.match(/- Pattern\n/g).length, 1, 'words already there are not added twice');
+
+  r = run(root, 'undo', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /still in the word library/);
+  assert.deepEqual(fs.readdirSync(clips).sort(), ORIGINAL);
+
+  r = run(root, 'rename', 'Trip', '--folders');
+  assert.equal(r.code, 0, r.out);
+  assert.ok(fs.existsSync(path.join(clips, 'Mood', 'Pattern_Lab_Moving_Mood_003.SRT')));
+  r = run(root, 'undo', 'Trip');
+  assert.match(r.out, /removed 2 empty folder/);
+  assert.deepEqual(fs.readdirSync(clips).sort(), ORIGINAL);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('the first renaming makes the word library', { skip }, () => {
+  const { root, work } = setup({ library: false });
+  run(root, 'scan', 'Trip');
+  let r = run(root, 'words', 'Trip');
+  assert.match(r.out, /No word library yet/);
+  fs.writeFileSync(path.join(work, 'batch.md'), '| 1 | Bars_Studio_Scrolling_B-roll | B-roll | Bars |\n| 2 | Bars_Studios_Scrolling_B-roll | B-roll | Bars |\n');
+  r = run(root, 'add', 'Trip');
+  assert.match(r.out, /Studio \(row 1; looks like Studios\); Studios \(row 2; looks like Studio\)/, 'close words in one batch are pointed out');
+  fs.writeFileSync(path.join(work, 'batch.md'), '| 2 | Bars_Studio_Scrolling_B-roll | B-roll | Bars |\n');
+  r = run(root, 'add', 'Trip');
+  assert.doesNotMatch(r.out, /New words/, 'a word another row uses is not new');
+  r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.equal(fs.readFileSync(path.join(root, 'word-library.md'), 'utf8'), [
+    '# Word library',
+    '',
+    'The words of names you approved. New names reuse them where they fit, so the same thing gets the same word in every project. You can edit this file.',
+    '',
+    '## Subjects',
+    '- Bars',
+    '',
+    '## Places',
+    '- Studio',
+    '',
+    '## Actions',
+    '- Scrolling',
+    '',
+    '## Uses',
+    '- B-roll',
+    '',
+  ].join('\n'));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('rename refuses to overwrite a file that is already there', { skip }, () => {
+  const { root, clips, work } = setup();
+  run(root, 'scan', 'Trip');
+  fs.writeFileSync(path.join(work, 'batch.md'), '| 1 | Pattern_Lab_Moving_Detail | Detail | Bars |\n');
+  run(root, 'add', 'Trip');
+  fs.writeFileSync(path.join(clips, 'Pattern_Lab_Moving_Detail_001.MP4'), 'already here');
+  const r = run(root, 'rename', 'Trip');
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /is already there/);
+  assert.ok(fs.existsSync(path.join(clips, 'C0001.MP4')));
+  assert.equal(fs.readFileSync(path.join(clips, 'Pattern_Lab_Moving_Detail_001.MP4'), 'utf8'), 'already here');
+  assert.ok(!fs.existsSync(path.join(root, 'word-library.md')) || !/Detail_001/.test(fs.readFileSync(path.join(root, 'word-library.md'), 'utf8')));
+  fs.rmSync(root, { recursive: true, force: true });
+});
