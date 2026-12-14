@@ -24,6 +24,7 @@ const STATE_FILE = 'files.json';
 const LIST_FILE = 'rename-list.md';
 const BATCH_FILE = 'batch.md';
 const LIBRARY_FILE = 'word-library.md';
+const WORD_LIST_FILE = 'word-list.md';
 const FFMPEG_STATIC = 'ffmpeg-static@5.3.0';
 const BAD = /[\\/:*?"<>|\u0000-\u001f]/;
 const BAD_ALL = /[\\/:*?"<>|\u0000-\u001f]/g;
@@ -36,13 +37,16 @@ const HELP = `footage.mjs: helper for the footage-renamer skill.
       List the clips (and photos with --photos). Writes files.json and
       rename-list.md to the work folder and prints a summary.
   node footage.mjs words [<folder>]
-      Print the word library and, with a folder, the words used in its list.
+      Print the word library and, with a folder, its word list (marking words
+      new to the library or close to another word) and any words its names
+      use that are on neither.
   node footage.mjs pictures <folder> [--sample N | --from N --to N]
       Make one picture per file (start, middle and end frame of a clip; a
       small copy of a photo). With --sample or --from/--to, print the paths.
   node footage.mjs add <folder>
-      Put the rows in batch.md into rename-list.md, add the numbers and file
-      endings, and print what still needs a name and any problems.
+      Put the rows in batch.md into rename-list.md (a description, a new
+      name, or both; an empty cell keeps what is there), add the numbers and
+      file endings, and print what is still missing, new words and problems.
   node footage.mjs status <folder>
       Like add, but changes nothing.
   node footage.mjs order <folder> filmed|name
@@ -50,14 +54,16 @@ const HELP = `footage.mjs: helper for the footage-renamer skill.
       names. The words of the new names stay; the numbers follow the order.
   node footage.mjs rename <folder> [--dry-run] [--folders]
       Rename the files as rename-list.md says, log every change, and save
-      the words of the new names to the word library.
+      the words of the new names to the word library, with their notes from
+      the word list.
       --folders also moves each file into a folder named after its use.
   node footage.mjs undo <folder>
       Put back the names from the latest log.
 
 The work folder is "renaming <folder name>" in the current folder, unless
-you give --work <path>. The word library is word-library.md in the current
-folder, unless you give --library <path>.`;
+you give --work <path>. A folder's word list is word-list.md in its work
+folder. The word library is word-library.md in the current folder, unless
+you give --library <path>.`;
 
 // ---------- small helpers ----------
 
@@ -478,9 +484,11 @@ function partOfHeading(text) {
   return /subject/.test(t) ? 'subjects' : /place/.test(t) ? 'places' : /action/.test(t) ? 'actions' : /\buses?\b/.test(t) ? 'uses' : null;
 }
 
+// Reads the word library or a folder's word list: "## Subjects" and so on, then
+// one "- Word: what it means" line per word.
 function loadLibrary(file) {
-  const lib = { found: false, path: file };
-  for (const p of PARTS) lib[p] = new Map(); // normalised word -> word as written
+  const lib = { found: false, path: file, notes: {} };
+  for (const p of PARTS) { lib[p] = new Map(); lib.notes[p] = new Map(); } // normalised word -> word, note
   if (!fs.existsSync(file)) return lib;
   lib.found = true;
   let cur = null;
@@ -488,12 +496,20 @@ function loadLibrary(file) {
     const h = /^#{1,4}\s+(.*)$/.exec(line);
     if (h) { cur = partOfHeading(h[1]); continue; }
     const b = /^\s*[-*]\s+(.+)$/.exec(line);
-    if (b && cur) {
-      const word = b[1].replace(/\*\*/g, '').split(/:|：|\s[—–-]\s/)[0].trim();
-      if (word && !lib[cur].has(norm(word))) lib[cur].set(norm(word), word);
-    }
+    if (!b || !cur) continue;
+    const text = b[1].replace(/\*\*/g, '');
+    const sep = /:|：|\s[—–-]\s/.exec(text);
+    const word = cleanWords(sep ? text.slice(0, sep.index) : text);
+    const note = sep ? text.slice(sep.index + sep[0].length).trim() : '';
+    if (!word || word.includes('_') || lib[cur].has(norm(word))) continue;
+    lib[cur].set(norm(word), word);
+    if (note) lib.notes[cur].set(norm(word), note);
   }
   return lib;
+}
+
+function wordListPath(work) {
+  return path.join(work, WORD_LIST_FILE);
 }
 
 // The four parts of a finished new name, or null when the row has no name yet.
@@ -525,10 +541,10 @@ function looksClose(a, b) {
   return editDistance(x, y) <= (n <= 4 ? 1 : 2);
 }
 
-// Words in the batch's rows that are in neither the library nor any other row.
-function newWords(rows, batchNs, lib) {
+// Words in the batch's rows that are not in the word list, the library or any other row.
+function newWords(rows, batchNs, lists) {
   const known = {};
-  for (const p of PARTS) known[p] = new Map(lib[p]);
+  for (const p of PARTS) known[p] = new Map(lists.flatMap((l) => [...l[p]]));
   for (const r of rows) {
     const parts = partsOf(r);
     if (batchNs.has(r.n) || !parts || parts.length !== 4) continue;
@@ -555,7 +571,7 @@ function newWords(rows, batchNs, lib) {
   return found;
 }
 
-function saveWords(file, rows) {
+function saveWords(file, rows, wordList) {
   const lib = loadLibrary(file);
   const add = {};
   for (const p of PARTS) add[p] = [];
@@ -576,7 +592,10 @@ function saveWords(file, rows) {
   ];
   for (const p of PARTS) {
     if (!add[p].length) continue;
-    const bullets = add[p].map((w) => `- ${w}`);
+    const bullets = add[p].map((w) => {
+      const note = wordList.notes[p].get(norm(w));
+      return note ? `- ${w}: ${note}` : `- ${w}`;
+    });
     const h = lines.findIndex((l) => { const m = /^#{1,4}\s+(.*)$/.exec(l); return m && partOfHeading(m[1]) === p; });
     if (h === -1) {
       while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
@@ -624,11 +643,14 @@ function sortItems(items, how) {
 
 function report(rows, problems, found) {
   const named = rows.filter((r) => r.newName).length;
-  console.log(`${named} of ${rows.length} files have a new name.`);
-  const next = rows.find((r) => !r.newName);
-  if (next) console.log(`Next file without a name: row ${next.n} (${next.current}).`);
+  const described = rows.filter((r) => r.what).length;
+  console.log(`${named} of ${rows.length} files have a new name; ${described} have a description.`);
+  const nextDesc = rows.find((r) => !r.what);
+  const nextName = rows.find((r) => !r.newName);
+  if (nextDesc) console.log(`Next file without a description: row ${nextDesc.n} (${nextDesc.current}).`);
+  if (nextName && (!nextDesc || named)) console.log(`Next file without a name: row ${nextName.n} (${nextName.current}).`);
   if (found.length) {
-    console.log(`New words (${found.length}), not in the word library or in other rows. If one means the same as a word already used, use that word instead:`);
+    console.log(`New words (${found.length}), not on the word list, in the word library or in other rows. If one means the same as a word already there, use that word instead:`);
     for (const p of PARTS) {
       const f = found.filter((x) => x.part === p);
       if (f.length) console.log(`- ${TITLES[p]}: ${f.map((x) => `${x.word} (row ${x.row}${x.close.length ? `; looks like ${x.close.join(', ')}` : ''})`).join('; ')}`);
@@ -773,14 +795,16 @@ function addRows(args, write) {
       let rest = cells.slice(1);
       if (rest.length >= 3 && rest[0].toLowerCase() === r.current.toLowerCase()) rest = rest.slice(1);
       const [newName = '', use = '', ...what] = rest;
-      r.newName = newName; r.use = use; r.what = what.join(' / ');
+      const desc = what.join(' / ').trim();
+      if (newName) { r.newName = newName; r.use = use; } else if (use) r.use = use;
+      if (desc) r.what = desc;
       batchNs.add(n);
       added++;
     }
   }
   finishRows(rows);
   problems.push(...checkRows(rows));
-  const found = newWords(rows, batchNs, loadLibrary(libraryPath(args)));
+  const found = newWords(rows, batchNs, [loadLibrary(libraryPath(args)), loadLibrary(wordListPath(work))]);
   if (write) {
     writeList(work, state, rows);
     if (fs.existsSync(batch)) fs.writeFileSync(batch, '');
@@ -791,33 +815,50 @@ function addRows(args, write) {
 
 function words(args) {
   const lib = loadLibrary(libraryPath(args));
+  const show = (p, ws) => console.log(`- ${TITLES[p]}: ${ws.join(', ') || '(none yet)'}`);
   if (lib.found) {
     console.log(`Word library: ${lib.path}`);
-    for (const p of PARTS) console.log(`- ${TITLES[p]}: ${[...lib[p].values()].join(', ') || '(none yet)'}`);
+    for (const p of PARTS) show(p, [...lib[p].values()]);
   } else console.log(`No word library yet (${lib.path}). It is made after the first renaming, from the names the person approved.`);
   if (!args._[1]) return;
   const folder = footageFolder(args);
   const work = workFolder(args, folder);
   const rows = loadRows(work, loadState(work, folder));
   finishRows(rows);
-  const used = {};
-  for (const p of PARTS) used[p] = new Map();
+  const list = loadLibrary(wordListPath(work));
+  if (list.found) {
+    console.log(`Word list for this folder: ${list.path}`);
+    for (const p of PARTS) {
+      const ws = [...list[p]].map(([k, w]) => {
+        if (lib[p].has(k)) return w; // already approved before
+        const marks = lib.found ? ['new'] : [];
+        const close = [...lib[p], ...list[p]].filter(([kk]) => kk !== k && looksClose(k, kk)).map(([, x]) => x);
+        if (close.length) marks.push(`looks like ${[...new Set(close)].join(', ')}`);
+        return marks.length ? `${w} (${marks.join('; ')})` : w;
+      });
+      show(p, ws);
+    }
+  } else console.log(`No word list for this folder yet (${list.path}).`);
+  const off = {};
+  for (const p of PARTS) off[p] = new Map();
   for (const r of rows) {
     const parts = partsOf(r);
     if (!parts || parts.length !== 4) continue;
     PARTS.forEach((p, i) => {
       const k = norm(parts[i]);
-      if (lib[p].has(k)) return;
-      const u = used[p].get(k) || { word: parts[i], count: 0 };
-      u.count++;
-      used[p].set(k, u);
+      if (lib[p].has(k) || list[p].has(k)) return;
+      const u = off[p].get(k) || { word: parts[i], rows: [] };
+      u.rows.push(r.n);
+      off[p].set(k, u);
     });
   }
-  const any = PARTS.some((p) => used[p].size);
-  console.log(any ? 'Used in this list so far, not in the library yet (times used):' : 'This list uses no words outside the library yet.');
-  for (const p of PARTS) {
-    if (used[p].size) console.log(`- ${TITLES[p]}: ${[...used[p].values()].map((u) => `${u.word} (${u.count})`).join(', ')}`);
-  }
+  const rowText = (ns) => (ns.length > 10 ? `${ns.slice(0, 10).join(', ')} and ${ns.length - 10} more` : ns.join(', '));
+  if (PARTS.some((p) => off[p].size)) {
+    console.log(`Words in the new names that are not on the word list${lib.found ? ' or in the word library' : ''} (rows):`);
+    for (const p of PARTS) {
+      if (off[p].size) console.log(`- ${TITLES[p]}: ${[...off[p].values()].map((u) => `${u.word} (${rowText(u.rows)})`).join('; ')}`);
+    }
+  } else if (rows.some((r) => r.newName)) console.log(`Every word in the new names is on the word list${lib.found ? ' or in the word library' : ''}.`);
 }
 
 function order(args) {
@@ -936,7 +977,7 @@ function rename(args) {
   if (madeDirs.size) console.log(`Made ${madeDirs.size} folder(s) named after their use.`);
   console.log(`Log of every change: ${logPath}`);
   const lib = libraryPath(args);
-  const saved = saveWords(lib, rows);
+  const saved = saveWords(lib, rows, loadLibrary(wordListPath(work)));
   console.log(saved ? `Saved ${saved} new word(s) from these names to the word library: ${lib}` : `The word library already had every word in these names: ${lib}`);
 }
 

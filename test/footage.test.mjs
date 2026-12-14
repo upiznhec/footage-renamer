@@ -79,30 +79,55 @@ test('the whole flow: scan, pictures, add, words, order, rename, undo', { skip }
   r = run(root, 'pictures', 'Trip', '--from', '2', '--to', '3');
   assert.equal(r.out.trim().split('\n').filter((l) => l.endsWith('.jpg')).length, 2);
 
+  // A description for every file first, no names yet.
   fs.writeFileSync(path.join(work, 'batch.md'), [
-    '| 1 | Pattern_Lab_Moving bars_Detail | Detail | Colour bars |',
+    '| 1 | | | Colour bars, moving |',
+    '| 2 | | | Upright bars |',
+    '| 3 | | | Short clip of bars |',
+    '| 4 | | | A photo of bars |',
+  ].join('\n'));
+  r = run(root, 'add', 'Trip');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /0 of 4 files have a new name; 4 have a description/);
+  assert.match(r.out, /Next file without a name: row 1/);
+
+  // The word list the person checks, drawn from the descriptions and the library.
+  fs.writeFileSync(path.join(work, 'word-list.md'), [
+    '# Word list: Trip', '',
+    '## Subjects', '- Pattern: test bars', '',
+    '## Places', '- Lab', '',
+    '## Actions', '- Moving: the bars move', '- Moving bars: colour bars that scroll', '- Still: nothing moves', '',
+    '## Uses', '- Detail', '- Mood',
+  ].join('\n'));
+  r = run(root, 'words', 'Trip');
+  assert.match(r.out, /Subjects: Pattern\b/);
+  assert.match(r.out, /Word list for this folder/);
+  assert.match(r.out, /Actions: Moving, Moving-bars \(new; looks like Moving\), Still \(new\)/, 'the list marks words new to the library and close to another word');
+
+  // Names from the word list; the descriptions stay.
+  fs.writeFileSync(path.join(work, 'batch.md'), [
+    '| 1 | Pattern_Lab_Moving-bars_Detail | Detail |',
     '| 2 | C0002.MP4 | Pattern_Lab_Moving_Mood_002.MP4 | Mood | Upright bars |',
-    '| 3 | Pattern_Lab_Moving | Mood | Too few parts |',
-    '| 4 | Patterns_Lab_Sitting_Detail | Detail | A word close to one in the library |',
+    '| 3 | Pattern_Lab_Moving | Mood |',
+    '| 4 | Patterns_Lab_Sitting_Detail | Detail |',
   ].join('\n'));
   r = run(root, 'add', 'Trip');
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /4 of 4 files have a new name/);
   assert.match(r.out, /Row 3: the name has 3 part/);
-  assert.match(r.out, /Patterns \(row 4; looks like Pattern\)/, 'a new word close to a library word is pointed out');
-  assert.match(r.out, /Moving-bars \(row 1; looks like Moving\)/, 'a word that starts with a library word is pointed out');
-  assert.doesNotMatch(r.out, /not in the Subjects list/, 'words outside the library are allowed');
+  assert.match(r.out, /Patterns \(row 4; looks like Pattern\)/, 'a new word close to a known word is pointed out');
+  assert.match(r.out, /Actions: Sitting \(row 4\)/, 'a word off the word list is allowed and pointed out');
+  assert.doesNotMatch(r.out, /Moving-bars \(row/, 'a word on the word list is not new');
   assert.equal(fs.readFileSync(path.join(work, 'batch.md'), 'utf8'), '');
-  assert.match(listOf(work), /\| 1 \| C0001\.MP4 \| Pattern_Lab_Moving-bars_Detail_001\.MP4 \|/);
+  assert.match(listOf(work), /\| 1 \| C0001\.MP4 \| Pattern_Lab_Moving-bars_Detail_001\.MP4 \| Detail \| Colour bars, moving \|/, 'a row without a description keeps the one it had');
   assert.match(listOf(work), /\| 2 \| C0002\.MP4 \| Pattern_Lab_Moving_Mood_002\.MP4 \|/);
 
-  fs.writeFileSync(path.join(work, 'batch.md'), '| 3 | Pattern_Lab_Moving_Mood | Mood | Short clip |\n| 4 | Pattern_Lab_Still_Detail | Detail | A photo |\n');
+  fs.writeFileSync(path.join(work, 'batch.md'), '| 3 | Pattern_Lab_Moving_Mood | Mood |\n| 4 | Pattern_Lab_Still_Detail | Detail |\n');
   r = run(root, 'add', 'Trip');
   assert.match(r.out, /Problems: none/);
 
   r = run(root, 'words', 'Trip');
-  assert.match(r.out, /Subjects: Pattern\b/);
-  assert.match(r.out, /Actions: Moving-bars \(1\), Still \(1\)/);
+  assert.match(r.out, /Every word in the new names is on the word list or in the word library/);
 
   r = run(root, 'order', 'Trip', 'filmed');
   assert.equal(r.code, 0, r.out);
@@ -128,7 +153,7 @@ test('the whole flow: scan, pictures, add, words, order, rename, undo', { skip }
   ]);
   assert.match(r.out, /Saved 2 new word\(s\)/);
   const lib = fs.readFileSync(path.join(root, 'word-library.md'), 'utf8');
-  assert.match(lib, /## Actions\n- Moving\n- Still\n- Moving-bars\n/, 'approved words join their part of the library, in list order');
+  assert.match(lib, /## Actions\n- Moving\n- Still: nothing moves\n- Moving-bars: colour bars that scroll\n/, 'approved words join the library in list order, with their notes from the word list');
   assert.equal(lib.match(/- Pattern\n/g).length, 1, 'words already there are not added twice');
 
   r = run(root, 'undo', 'Trip');
